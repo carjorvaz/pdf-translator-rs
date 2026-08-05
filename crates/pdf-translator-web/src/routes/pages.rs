@@ -91,6 +91,7 @@ pub async fn view_page(
         page,
         is_translated,
         has_translations,
+        state.target_languages.clone(),
         current_source,
         current_target,
         current_color,

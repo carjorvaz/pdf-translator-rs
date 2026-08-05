@@ -2,7 +2,7 @@
 
 use axum::extract::{Form, Path, State};
 use axum::http::StatusCode;
-use pdf_translator_core::{Lang, TextColor, source_languages, target_languages};
+use pdf_translator_core::{Lang, TextColor, source_languages};
 use std::sync::Arc;
 
 use super::SettingsForm;
@@ -33,7 +33,8 @@ pub async fn update_settings(
     };
     let target = match update.target_lang {
         Some(target)
-            if target_languages()
+            if state
+                .target_languages
                 .iter()
                 .any(|language| language.code == target) =>
         {

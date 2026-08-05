@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+url='https://archive.org/download/fablesdelfontain00lfonrich/fablesdelfontain00lfonrich.pdf'
+expected_size=41238362
+expected_md5='a1bc580406adb067226e2f2326e92cb2'
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/pdf-translator"
+pdf_path="$cache_dir/fablesdelfontain00lfonrich.pdf"
+output_path="${1:-}"
+
+if [[ -z "$output_path" ]]; then
+  printf 'usage: %s OUTPUT.pdf [CACHE.pdf]\n' "$0" >&2
+  exit 2
+fi
+if [[ $# -ge 2 ]]; then
+  pdf_path=$2
+fi
+mkdir -p "$(dirname "$pdf_path")" "$(dirname "$output_path")"
+
+if [[ ! -f "$pdf_path" ]]; then
+  tmp="$pdf_path.part"
+  trap 'rm -f "$tmp"' EXIT
+  curl --fail --location --retry 3 --output "$tmp" "$url"
+  mv "$tmp" "$pdf_path"
+fi
+
+actual_size=$(wc -c < "$pdf_path" | tr -d '[:space:]')
+if [[ "$actual_size" != "$expected_size" ]]; then
+  printf 'unexpected PDF size: got %s, expected %s\n' "$actual_size" "$expected_size" >&2
+  exit 1
+fi
+if command -v md5 >/dev/null 2>&1; then
+  actual_md5=$(md5 -q "$pdf_path")
+elif command -v md5sum >/dev/null 2>&1; then
+  actual_md5=$(md5sum "$pdf_path" | cut -d ' ' -f1)
+else
+  printf 'need md5 (macOS) or md5sum (Linux)\n' >&2
+  exit 1
+fi
+if [[ "$actual_md5" != "$expected_md5" ]]; then
+  printf 'unexpected PDF MD5: got %s, expected %s\n' "$actual_md5" "$expected_md5" >&2
+  exit 1
+fi
+
+nix develop --command cargo run -p pdf-translator-core --example debug_overlay -- \
+  "$pdf_path" "$output_path" 40
+printf 'fable regression output: %s\n' "$output_path"

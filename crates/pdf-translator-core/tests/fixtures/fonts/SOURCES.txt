@@ -1,0 +1,25 @@
+Test-only static TrueType fixtures; not compiled into production binaries.
+
+NotoSansSC-Regular.ttf
+Upstream variable glyf TTF: https://github.com/notofonts/noto-cjk/blob/165c01b46ea533872e002e0785ff17e44f6d97d8/Sans/Variable/TTF/Subset/NotoSansSC-VF.ttf
+Revision: 165c01b46ea533872e002e0785ff17e44f6d97d8
+Source SHA-256: d68bafcb48a2707749396aa12bbbd833cb70401f3a9a689fd2902c7e0d295964
+Conversion: fonttools 4.63.0 varLib.instancer NotoSansSC-VF.ttf wght=400 --output NotoSansSC-Regular.ttf
+Output SHA-256: 812bcef5d659210d8cd6ebf74169cf72b3c4d08ced24b048d8d71e3eff965b6b
+Output size: 10596288 bytes
+License: NotoSansSC-OFL.txt, fetched from the same pinned revision (SHA-256 6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2).
+The pinned OFL declares no Reserved Font Name after its copyright statement. Instancing retains the upstream Noto Sans SC family name and does not subset the already-upstream-provided SC subset.
+
+NotoSansDevanagari-Regular.ttf
+Upstream: https://github.com/notofonts/noto-fonts/blob/4c73b21790f0e0c0a51bb947e78f98646e6c49c2/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Regular.ttf
+Revision: 4c73b21790f0e0c0a51bb947e78f98646e6c49c2
+SHA-256: 385e78e6359a9d88a0f243d53b1209d7548361ba2194e2b9ec779bcaa7e8949d
+Size: 219212 bytes
+
+NotoSansThai-Regular.ttf
+Upstream: https://github.com/notofonts/noto-fonts/blob/50727a0a59f37bff13413d4000475907f0857c94/hinted/ttf/NotoSansThai/NotoSansThai-Regular.ttf
+Revision: 50727a0a59f37bff13413d4000475907f0857c94
+SHA-256: 404ddfb5ed0aaa6b6ec8a85700d682978992062d67da93903967b56cbd9a4acc
+Size: 37752 bytes
+
+The Devanagari and Thai files are distributed under the SIL Open Font License 1.1 in OFL.txt.

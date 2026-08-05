@@ -21,7 +21,7 @@ Inspired by [pdf-translator-for-human](https://github.com/davideuler/pdf-transla
 - **Web Interface**: Side-by-side view of original and translated pages, translate on demand
 - **CLI Tool**: Batch translate entire documents
 - **OpenAI-compatible APIs**: Works with llama.cpp, DeepSeek, OpenAI, etc.
-- **Output languages**: English, French, German, Spanish, Italian, Portuguese
+- **Output languages**: Latin-script targets, Greek, Russian, Ukrainian, Bulgarian, Arabic, Persian, Urdu, and Hebrew, with mixed RTL/LTR layout
 
 ## Usage
 
@@ -64,6 +64,29 @@ cargo run --bin pdf-translator-web
 cargo run --bin pdf-translate -- input.pdf --source fr --target en --output translated.pdf
 ```
 
+For Ollama, first install a model (`ollama pull gemma2:2b`) and start Ollama,
+then pass the OpenAI-compatible `/v1` endpoint, the installed model name, and
+real paths to the built binary and input PDF:
+
+```bash
+cargo build --release --bin pdf-translate
+./target/release/pdf-translate ./input.pdf \
+  --source en \
+  --target ar \
+  --output ./translated-ar.pdf \
+  --api-base http://localhost:11434/v1 \
+  --api-key ollama \
+  --model gemma2:2b
+```
+
+Add `--no-cache` when troubleshooting a changed endpoint, model, prompt, or
+translation result so the run cannot reuse previously translated pages.
+
+Ollama only supplies the translation text; PDF script support is handled by
+this project. Arabic output therefore requires a model that reliably returns
+logical-order Arabic Unicode rather than presentation-form glyphs. If output
+quality changes after switching an Ollama model, retry with `--no-cache`.
+
 ### Cloud APIs
 
 Both binaries load an ignored `.env` file when present and otherwise read the
@@ -85,7 +108,7 @@ For OpenAI, use `https://api.openai.com/v1` and an OpenAI model name instead.
 Local llama.cpp defaults require no key: `OPENAI_API_BASE` defaults to
 `http://localhost:8080/v1` and `OPENAI_MODEL` defaults to `default_model`.
 
-### CLI configuration
+### Configuration
 
 `config.example.toml` documents the CLI configuration file. Pass an exact file
 with `--config PATH`. Without `--config`, `pdf-translate` first tries
@@ -99,8 +122,8 @@ values take precedence over `.env`. `OPENAI_API_BASE`, `OPENAI_API_KEY`, and
 override both environment and file values. Other explicit flags such as
 `--source`, `--target`, and `--color` override their file values. When a flag
 or its corresponding environment variable is absent, the loaded configuration
-value is preserved. The web binary does not read `config.toml`; configure it
-with its CLI flags and the environment variables shown above.
+value is preserved. The web binary accepts the same file with `--config PATH`;
+its API flags and environment variables override only translator settings.
 
 ### NixOS Module
 
@@ -159,17 +182,91 @@ the exact unsafe-method `Origin` check when changing authentication. The basic
 authentication example is suitable for trusted personal access; use an
 identity-aware proxy with the same origin policy for multi-user deployments.
 
-### Live provider smoke test
+### Verification
 
-The manual `Live provider smoke` GitHub Actions workflow translates the
-committed test PDF through the real CLI and verifies a non-empty PDF result.
-Configure its `live-provider` environment with the `OPENAI_API_KEY` secret and
-the `OPENAI_API_BASE` and `OPENAI_MODEL` variables. It is never triggered by
-pull requests or ordinary pushes.
+Native MuPDF and font dependencies are pinned by Nix. Run the full CI-equivalent
+suite with `nix flake check`, or use `./scripts/visual-regression` for the
+focused translation-overlay harness. See the concise
+[repository map and visual invariants](docs/repository-map.md) before changing
+PDF geometry; intentional golden updates use
+`./scripts/visual-regression --update` and require review of the JSON diff.
+For the recovered La Fontaine fable regression, use the opt-in script (never run by CI):
+
+```bash
+./scripts/fable-regression /tmp/fable-overlay.pdf
+```
+
+It caches and verifies the 1855 Internet Archive scan before exercising page index
+40 (display page 41) through the focused debug example. The example extracts and
+matches all ten visible French stanza lines, then overlays deterministic English
+counterparts using each source block's geometry. This covers the
+production-like all-covers-first and collision-adjustment path; synthetic visual
+fixtures cover grouped multiline anchoring. The PDF is not committed; pass a
+second argument to choose a cache path. Source:
+[Internet Archive](https://archive.org/details/fablesdelfontain00lfonrich).
+
+
+### Optional local font packs
+
+Large script fonts are opt-in and are never downloaded by the application.
+`config.example.toml` contains recipes for `noto_cjk_sc` (horizontal `zh-CN`
+only), `noto_sans_devanagari` (`hi`), and `noto_sans_thai` (`th`). The CLI and
+web UI advertise one of those targets only after its configured file passes
+bounded loading, static TrueType/table checks, OS/2 embedding-permission checks,
+required cmap coverage, and a script/language HarfRust shaping probe.
+Collections, CFF/PostScript outlines, variable fonts, color fonts, and vertical
+CJK are rejected. File paths are not written into PDFs or validation errors.
+Font bytes are snapshotted once at process startup; replacing an installed file
+requires restarting the CLI/web process and is never detected through a global
+path cache.
+
+The official Noto CJK static releases are CFF OTF/TTC, and the official glyf TTF
+is variable. Create the verified static Simplified Chinese instance with
+[fonttools 4.63.0](https://github.com/fonttools/fonttools/releases/tag/4.63.0):
+
+```bash
+curl -L -o NotoSansSC-VF.ttf \
+  https://raw.githubusercontent.com/notofonts/noto-cjk/165c01b46ea533872e002e0785ff17e44f6d97d8/Sans/Variable/TTF/Subset/NotoSansSC-VF.ttf
+# source SHA-256: d68bafcb48a2707749396aa12bbbd833cb70401f3a9a689fd2902c7e0d295964
+fonttools varLib.instancer NotoSansSC-VF.ttf wght=400 \
+  --output NotoSansSC-Regular.ttf
+# output: 10,596,288 bytes
+# output SHA-256: 812bcef5d659210d8cd6ebf74169cf72b3c4d08ced24b048d8d71e3eff965b6b
+```
+
+The pinned revision is
+[`165c01b46ea533872e002e0785ff17e44f6d97d8`](https://github.com/notofonts/noto-cjk/commit/165c01b46ea533872e002e0785ff17e44f6d97d8).
+The resulting file remains below the 32 MiB per-file limit. It is checked in
+only under `tests/fixtures/fonts/` (about 10.6 MB), is opened from disk by tests,
+and is never `include_bytes!`-compiled into production binaries. The pinned
+[Noto CJK OFL](https://github.com/notofonts/noto-cjk/blob/165c01b46ea533872e002e0785ff17e44f6d97d8/LICENSE)
+declares no Reserved Font Names. Fonttools instancing retains the upstream
+`Noto Sans SC` family name and does not further subset the official upstream SC
+subset. Normal CI runs loader, Chinese shaping, raster, and exact extraction:
+
+```bash
+cargo test -p pdf-translator-core --test integration \
+  cjk_optional_pack_shapes_rasters_and_extracts_exactly
+```
+
+The deterministic CJK/Indic/Thai integration fixtures and pinned licenses and
+provenance are in `crates/pdf-translator-core/tests/fixtures/fonts/`.
+
+- Devanagari:
+  [`4c73b217…/NotoSansDevanagari-Regular.ttf`](https://raw.githubusercontent.com/notofonts/noto-fonts/4c73b21790f0e0c0a51bb947e78f98646e6c49c2/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Regular.ttf),
+  SHA-256 `385e78e6359a9d88a0f243d53b1209d7548361ba2194e2b9ec779bcaa7e8949d`.
+- Thai:
+  [`50727a0a…/NotoSansThai-Regular.ttf`](https://raw.githubusercontent.com/notofonts/noto-fonts/50727a0a59f37bff13413d4000475907f0857c94/hinted/ttf/NotoSansThai/NotoSansThai-Regular.ttf),
+  SHA-256 `404ddfb5ed0aaa6b6ec8a85700d682978992062d67da93903967b56cbd9a4acc`.
+
+These exact files pass shaping, raster, and exact-extraction tests. Other local
+font builds are accepted only if they satisfy the same loader contract.
 
 ## Limitations
 
-- **Output languages**: English, French, German, Spanish, Italian, Portuguese only (PDF font encoding limitation).
+- **Output scripts**: Latin, Greek, Cyrillic, Arabic, and Hebrew targets are exposed only with bundled-font coverage, HarfRust OpenType shaping, raster checks, and exact logical-text extraction tests. Noto Sans Symbols 2 supplies monochrome fallback glyphs for common symbols and punctuation; it is not an emoji or color-font renderer.
+- **Optional scripts**: CJK, Devanagari, and Thai remain unbundled to keep the default binary small. Their predefined experimental targets appear only with a validated local pack; vertical CJK, generic language claims, and color fonts remain unsupported.
+- **PDF text semantics**: Translated lines carry exact logical text in a uniquely marked PDF `ActualText` span, while shaped clusters retain `ToUnicode` mappings. This project's `TextExtractor` returns that logical text without duplicate visual glyph text; external extractors vary because the MuPDF bundled by `mupdf-rs` 0.4 predates `ActualText` support and newer MuPDF/Poppler releases still differ on mixed-bidi shaped spans.
 - **Text extraction**: Works best with PDFs that have embedded text. Scanned documents need OCR preprocessing (e.g., [Tesseract](https://github.com/tesseract-ocr/tesseract)).
 
 ## Design
@@ -178,7 +275,7 @@ The web UI uses [HTMX](https://htmx.org/) following hypermedia/HATEOAS principle
 
 ## Bundled Assets
 
-This project includes [Noto Serif](https://fonts.google.com/noto/specimen/Noto+Serif) by Google, licensed under the [SIL Open Font License 1.1](crates/pdf-translator-core/assets/OFL.txt). The font is embedded in the binary for PDF text rendering.
+PDF rendering uses four local, build-time assets: [Noto Serif](https://fonts.google.com/noto/specimen/Noto+Serif) (Latin, Greek, Cyrillic), [Noto Naskh Arabic](https://fonts.google.com/noto/specimen/Noto+Naskh+Arabic) (Arabic, Persian, Urdu), [Noto Sans Hebrew](https://fonts.google.com/noto/specimen/Noto+Sans+Hebrew), and [Noto Sans Symbols 2](https://fonts.google.com/noto/specimen/Noto+Sans+Symbols+2). The latter two add about 668 KB to the binary; a PDF embeds and compresses only faces actually used on that page, and repeated full font programs are deduplicated when pages are combined. All four are licensed under the [SIL Open Font License 1.1](crates/pdf-translator-core/assets/OFL.txt); Noto Naskh Arabic also carries its upstream [OFL copy](crates/pdf-translator-core/assets/NotoNaskhArabic-OFL.txt). Exact upstream paths, retrieval date, and SHA-256 hashes are recorded in the [Arabic](crates/pdf-translator-core/assets/NotoNaskhArabic-SOURCE.txt), [Hebrew](crates/pdf-translator-core/assets/NotoSansHebrew-SOURCE.txt), and [Symbols 2](crates/pdf-translator-core/assets/NotoSansSymbols2-SOURCE.txt) provenance files.
 
 ## License
 

@@ -1,6 +1,7 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use lopdf::Document as LoDocument;
 use mupdf::{Document as MuDocument, MetadataName};
 
 use crate::error::{Error, Result};
@@ -20,6 +21,8 @@ pub struct PdfDocument {
     page_count: usize,
     /// Content-based cache ID (MD5 hex), computed once on load
     cache_id: String,
+    /// Lazily parsed low-level document, shared by clones for semantic extraction.
+    lopdf: Arc<OnceLock<Option<LoDocument>>>,
 }
 
 /// Document metadata
@@ -97,6 +100,7 @@ impl PdfDocument {
             metadata,
             page_count,
             cache_id,
+            lopdf: Arc::new(OnceLock::new()),
         })
     }
 
@@ -142,6 +146,18 @@ impl PdfDocument {
             .map_err(|e| Error::PdfOpen(format!("Failed to open document: {e}")))
     }
 
+    /// Parse the low-level document at most once and share it across page extractors.
+    pub(crate) fn lopdf_document(&self) -> Option<&LoDocument> {
+        self.lopdf
+            .get_or_init(|| LoDocument::load_mem(&self.bytes).ok())
+            .as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lopdf_cache_initialized(&self) -> bool {
+        self.lopdf.get().is_some()
+    }
+
     /// Cache key component derived from document content.
     ///
     /// MD5 hash of the PDF bytes, computed once on load.
@@ -161,6 +177,7 @@ impl Clone for PdfDocument {
             metadata: self.metadata.clone(),
             page_count: self.page_count,
             cache_id: self.cache_id.clone(),
+            lopdf: Arc::clone(&self.lopdf),
         }
     }
 }
@@ -172,6 +189,7 @@ impl std::fmt::Debug for PdfDocument {
             .field("metadata", &self.metadata)
             .field("bytes_len", &self.bytes.len())
             .field("cache_id", &self.cache_id)
+            .field("lopdf_initialized", &self.lopdf.get().is_some())
             .finish()
     }
 }

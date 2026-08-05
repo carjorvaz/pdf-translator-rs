@@ -19,7 +19,7 @@
 
 use askama::Template;
 use askama_web::WebTemplate;
-use pdf_translator_core::{LanguageOption, source_languages, target_languages};
+use pdf_translator_core::{LanguageOption, source_languages};
 
 use crate::state::ViewMode;
 
@@ -74,6 +74,7 @@ impl AppTemplate {
         page: usize,
         is_translated: bool,
         has_translations: bool,
+        target_languages: Vec<LanguageOption>,
         current_source: String,
         current_target: String,
         current_color: String,
@@ -88,7 +89,7 @@ impl AppTemplate {
             has_translations,
             is_translated,
             source_languages: source_languages(),
-            target_languages: target_languages(),
+            target_languages,
             current_source,
             current_target,
             current_color,

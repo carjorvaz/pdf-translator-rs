@@ -1,0 +1,6 @@
+Noto Sans Symbols 2 Regular
+Upstream: https://github.com/notofonts/noto-fonts
+Source path: hinted/ttf/NotoSansSymbols2/NotoSansSymbols2-Regular.ttf
+Revision: main (retrieved 2026-07-12)
+License: SIL Open Font License 1.1; see OFL.txt
+SHA-256: 630846d528dbe4c4981370a4d0a9475a1fd1491a129bb411f8e157cdb5de13c6

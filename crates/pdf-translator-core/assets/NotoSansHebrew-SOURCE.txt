@@ -1,0 +1,6 @@
+Noto Sans Hebrew Regular
+Upstream: https://github.com/notofonts/noto-fonts
+Source path: hinted/ttf/NotoSansHebrew/NotoSansHebrew-Regular.ttf
+Revision: main (retrieved 2026-07-12)
+License: SIL Open Font License 1.1; see OFL.txt
+SHA-256: a7fa16fffb27bedb060a0866267c29e9859aeb9c21cc33f5b3aaf6eb062eca85

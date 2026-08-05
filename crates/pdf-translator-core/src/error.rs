@@ -29,6 +29,10 @@ pub enum Error {
     #[error("failed to create PDF overlay: {0}")]
     PdfOverlay(String),
 
+    /// Target language cannot be rendered into the output PDF
+    #[error("unsupported target language for PDF rendering: {0}")]
+    PdfUnsupportedTargetLanguage(String),
+
     /// Failed to save a PDF
     #[error("failed to save PDF: {0}")]
     PdfSave(String),
@@ -55,10 +59,6 @@ pub enum Error {
     /// API key not configured for translation service
     #[error("translation API key not configured")]
     TranslationMissingApiKey,
-
-    /// Unsupported language for translation
-    #[error("unsupported language for translation: {0}")]
-    TranslationUnsupportedLanguage(String),
 
     /// Translation request timed out
     #[error("translation request timed out")]

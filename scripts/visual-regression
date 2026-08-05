@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+if ! command -v nix >/dev/null 2>&1; then
+  printf 'error: Nix is required; install it from https://nixos.org/download/\n' >&2
+  printf 'then rerun: %s [--update]\n' "$0" >&2
+  exit 127
+fi
+
+case "${1:-}" in
+  "") update=0 ;;
+  --update) update=1 ;;
+  *)
+    printf 'usage: %s [--update]\n' "$0" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "$update" == 1 ]]; then
+  printf 'Regenerating checked-in visual metrics with the pinned Nix environment...\n'
+  exec nix develop --command env PDF_TRANSLATOR_UPDATE_GOLDENS=1 \
+    cargo test -p pdf-translator-core --test visual_regression -- --nocapture
+fi
+
+exec nix develop --command \
+  cargo test -p pdf-translator-core --test visual_regression -- --nocapture
