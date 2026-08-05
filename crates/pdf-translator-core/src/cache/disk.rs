@@ -1,8 +1,9 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
 
 use tracing::{debug, warn};
 
@@ -11,6 +12,18 @@ use crate::error::{Error, Result};
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 const CACHE_KEY_LEN: usize = 32;
 const TEMP_PREFIX: &str = ".tmp-";
+
+/// Default maximum total size of the on-disk cache: 512 MiB.
+const DEFAULT_MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+/// Default entry time-to-live: 30 days.
+const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Bounds enforced by [`DiskCache`]; `None` disables the corresponding bound.
+#[derive(Debug, Clone, Copy)]
+struct DiskLimits {
+    max_bytes: Option<u64>,
+    ttl: Option<Duration>,
+}
 
 /// Disk-based cache using one atomically replaced file per opaque cache key.
 #[derive(Clone)]
@@ -21,10 +34,28 @@ pub struct DiskCache {
 struct DiskCacheInner {
     path: PathBuf,
     operations: RwLock<()>,
+    limits: DiskLimits,
 }
 
 impl DiskCache {
+    /// Opens the cache at `path` with the default bounds
+    /// (`DEFAULT_MAX_CACHE_BYTES`, `DEFAULT_CACHE_TTL`).
     pub fn new(path: impl AsRef<Path>) -> Result<Self> {
+        Self::with_limits(path, Some(DEFAULT_MAX_CACHE_BYTES), Some(DEFAULT_CACHE_TTL))
+    }
+
+    /// Opens the cache at `path` with explicit bounds.
+    ///
+    /// `max_bytes` caps the total on-disk size; an insert that would exceed it
+    /// evicts the oldest entries (by modified time) until the cache fits.
+    /// `ttl` marks entries older than the duration stale: they read as misses
+    /// and are purged opportunistically. `None` disables the corresponding
+    /// bound.
+    pub fn with_limits(
+        path: impl AsRef<Path>,
+        max_bytes: Option<u64>,
+        ttl: Option<Duration>,
+    ) -> Result<Self> {
         let path = path.as_ref();
         fs::create_dir_all(path).map_err(|error| {
             Error::CacheInit(format!(
@@ -39,31 +70,87 @@ impl DiskCache {
             inner: Arc::new(DiskCacheInner {
                 path: path.to_path_buf(),
                 operations: RwLock::new(()),
+                limits: DiskLimits { max_bytes, ttl },
             }),
         })
     }
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let path = self.key_path(key)?;
-        let _guard = self
+        let guard = self
             .inner
             .operations
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_file() => match fs::read(&path) {
-                Ok(value) => Some(value),
-                Err(error) => {
-                    warn!("Cache read error for {}: {error}", path.display());
-                    None
-                }
-            },
-            Ok(_) => None,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        // Open first, then verify the *opened handle* (fstat): a symlink
+        // swapped in between a path-based check and the read cannot redirect
+        // it. On unix the open itself also refuses symlinks (O_NOFOLLOW).
+        let opened = open_cache_entry(&path);
+        let mut file = match opened {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
             Err(error) => {
-                warn!("Cache metadata error for {}: {error}", path.display());
-                None
+                warn!("Cache read error for {}: {error}", path.display());
+                return None;
+            }
+        };
+
+        // Stale entries read as misses; purge them outside the read lock.
+        if self.is_expired(&file) {
+            drop(file);
+            drop(guard);
+            self.purge_expired_entry(&path);
+            return None;
+        }
+
+        let mut value = Vec::new();
+        if let Err(error) = file.read_to_end(&mut value) {
+            warn!("Cache read error for {}: {error}", path.display());
+            return None;
+        }
+        Some(value)
+    }
+
+    /// True when the entry held by `file` is older than the configured TTL.
+    fn is_expired(&self, file: &File) -> bool {
+        let Some(ttl) = self.inner.limits.ttl else {
+            return false;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        let Ok(modified) = metadata.modified() else {
+            return false;
+        };
+        SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|age| age >= ttl)
+    }
+
+    /// Best-effort removal of an entry that was stale when opened. Re-verifies
+    /// staleness under the write lock so a concurrently replaced entry is not
+    /// deleted.
+    fn purge_expired_entry(&self, path: &Path) {
+        let _guard = self
+            .inner
+            .operations
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expired = open_cache_entry(path)
+            .ok()
+            .is_some_and(|file| self.is_expired(&file));
+        if !expired {
+            return;
+        }
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                warn!(
+                    "Failed to purge expired cache entry {}: {error}",
+                    path.display()
+                );
             }
         }
     }
@@ -105,6 +192,9 @@ impl DiskCache {
                 destination.display()
             )));
         }
+
+        // Still under the write lock: enforce size/TTL bounds atomically.
+        self.enforce_limits(&destination, value.len() as u64);
 
         Ok(())
     }
@@ -172,16 +262,12 @@ impl DiskCache {
 
     pub fn size_on_disk(&self) -> u64 {
         self.cache_files()
-            .map(|files| {
-                files
-                    .filter_map(|entry| entry.metadata().ok().map(|m| m.len()))
-                    .sum()
-            })
-            .unwrap_or(0)
+            .filter_map(|entry| entry.metadata().ok().map(|m| m.len()))
+            .sum()
     }
 
     pub fn len(&self) -> usize {
-        self.cache_files().map(Iterator::count).unwrap_or(0)
+        self.cache_files().count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -221,20 +307,87 @@ impl DiskCache {
         ))
     }
 
-    fn cache_files(&self) -> io::Result<impl Iterator<Item = fs::DirEntry>> {
-        let _guard = self
-            .inner
-            .operations
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entries = fs::read_dir(&self.inner.path)?
+    /// Enforces the configured size and TTL bounds. Must be called with the
+    /// write lock held (it takes no lock itself). Expired entries are purged
+    /// first, then the oldest entries by modified time are evicted until the
+    /// cache fits within `max_bytes`. Removals are best-effort: entries that
+    /// fail to unlink are skipped, and the entry just written is never a
+    /// candidate.
+    fn enforce_limits(&self, destination: &Path, inserted_len: u64) {
+        let (max_bytes, ttl) = (self.inner.limits.max_bytes, self.inner.limits.ttl);
+        if max_bytes.is_none() && ttl.is_none() {
+            return;
+        }
+
+        let now = SystemTime::now();
+        let mut entries: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+        let mut total = inserted_len;
+        for entry in self.cache_files_locked() {
+            let path = entry.path();
+            if path == destination {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
+            total = total.saturating_add(metadata.len());
+            entries.push((modified, path, metadata.len()));
+        }
+
+        if let Some(ttl) = ttl {
+            entries.retain(|(modified, path, len)| {
+                if now.duration_since(*modified).is_ok_and(|age| age >= ttl) {
+                    if fs::remove_file(path).is_ok() {
+                        total = total.saturating_sub(*len);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        if let Some(max_bytes) = max_bytes
+            && total > max_bytes
+        {
+            entries.sort_by_key(|(modified, _, _)| *modified);
+            for (_, path, len) in entries {
+                if total <= max_bytes {
+                    break;
+                }
+                if fs::remove_file(path).is_ok() {
+                    total = total.saturating_sub(len);
+                }
+            }
+        }
+    }
+
+    /// Lists valid cache entries without taking the operations lock; callers
+    /// must already hold it (read or write) so the listing cannot race with
+    /// mutation.
+    fn cache_files_locked(&self) -> Vec<fs::DirEntry> {
+        let Ok(entries) = fs::read_dir(&self.inner.path) else {
+            return Vec::new();
+        };
+        entries
             .filter_map(std::result::Result::ok)
             .filter(|entry| {
                 is_valid_key(&entry.file_name().to_string_lossy())
                     && entry.file_type().is_ok_and(|kind| kind.is_file())
             })
-            .collect::<Vec<_>>();
-        Ok(entries.into_iter())
+            .collect()
+    }
+
+    fn cache_files(&self) -> impl Iterator<Item = fs::DirEntry> {
+        let _guard = self
+            .inner
+            .operations
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.cache_files_locked().into_iter()
     }
 }
 
@@ -243,6 +396,67 @@ fn is_valid_key(key: &str) -> bool {
         && key
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Opens a cache entry and verifies the *opened handle* is a regular file.
+///
+/// The verification uses fstat on the handle rather than a path-based check,
+/// so a symlink swapped in between check and read can no longer redirect the
+/// read. On unix the open additionally passes `O_NOFOLLOW`, refusing a symlink
+/// at the final path component outright.
+fn open_cache_entry(path: &Path) -> io::Result<File> {
+    let file = open_no_follow(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cache entry is not a regular file: {}", path.display()),
+        ))
+    }
+}
+
+/// `O_NOFOLLOW` for `custom_flags`, hardcoded because `libc` is not a
+/// dependency: Linux and Android define it as `0o200000` (0x20000), Apple
+/// platforms as `0o000400` (0x000100).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NOFOLLOW: i32 = 0o200_000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos"
+))]
+const O_NOFOLLOW: i32 = 0o000_400;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos"
+))]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+}
+
+/// Platforms without a hardcoded `O_NOFOLLOW` value: plain open, with the
+/// fstat-regular-file check in [`open_cache_entry`] as the available guard.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos"
+)))]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    File::open(path)
 }
 
 #[cfg(unix)]
@@ -262,6 +476,7 @@ mod tests {
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
     const OTHER_KEY: &str = "fedcba9876543210fedcba9876543210";
+    const THIRD_KEY: &str = "abcdef0123456789abcdef0123456789";
 
     #[test]
     fn entries_persist_and_can_be_replaced_and_removed() {
@@ -356,5 +571,84 @@ mod tests {
             fs::read(directory.path().join("README")).expect("unowned contents"),
             b"unowned"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_does_not_follow_symlink_entries() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().expect("temp directory");
+        let cache = DiskCache::new(directory.path()).expect("cache");
+        let secret = directory.path().join("secret.txt");
+        fs::write(&secret, b"secret").expect("write secret file");
+        symlink(&secret, directory.path().join(KEY)).expect("create symlink entry");
+
+        assert_eq!(cache.get(KEY), None);
+        assert!(!cache.contains(KEY));
+        // The symlink must be neither followed nor removed.
+        assert!(fs::symlink_metadata(directory.path().join(KEY)).is_ok());
+        assert_eq!(fs::read(&secret).expect("read secret"), b"secret");
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn eviction_removes_oldest_entries_when_over_budget() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        // 20-byte budget: two 8-byte entries fit; the third insert must evict
+        // the oldest (by modified time) of the earlier two.
+        let cache = DiskCache::with_limits(directory.path(), Some(20), None).expect("cache");
+
+        cache.insert(KEY, b"aaaaaaaa").expect("insert first");
+        age_entry(&directory.path().join(KEY), 315_542_800);
+        cache.insert(OTHER_KEY, b"bbbbbbbb").expect("insert second");
+        age_entry(&directory.path().join(OTHER_KEY), 315_552_800);
+        cache.insert(THIRD_KEY, b"cccccccc").expect("insert third");
+
+        assert_eq!(cache.get(KEY), None);
+        assert_eq!(
+            cache.get(OTHER_KEY).as_deref(),
+            Some(b"bbbbbbbb".as_slice())
+        );
+        assert_eq!(
+            cache.get(THIRD_KEY).as_deref(),
+            Some(b"cccccccc".as_slice())
+        );
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.size_on_disk(), 16);
+    }
+
+    #[test]
+    fn expired_entries_are_not_returned_and_are_purged() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let cache = DiskCache::with_limits(directory.path(), None, Some(Duration::from_secs(60)))
+            .expect("cache");
+
+        cache.insert(KEY, b"fresh").expect("insert");
+        assert_eq!(cache.get(KEY).as_deref(), Some(b"fresh".as_slice()));
+
+        let path = directory.path().join(KEY);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open entry to age it");
+        file.set_modified(SystemTime::now() - Duration::from_secs(120))
+            .expect("age entry past TTL");
+
+        assert_eq!(cache.get(KEY), None);
+        assert!(!path.exists(), "stale entry should be purged by get");
+        assert_eq!(cache.len(), 0);
+    }
+
+    /// Pins `path`'s modified time to a fixed, unambiguous instant so eviction
+    /// order is deterministic regardless of filesystem timestamp granularity
+    /// (values are even and well past 1980 for FAT-style rounding).
+    fn age_entry(path: &Path, unix_seconds: u64) {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open entry to age it");
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(unix_seconds))
+            .expect("set modified time");
     }
 }

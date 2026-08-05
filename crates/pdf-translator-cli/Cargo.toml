@@ -24,8 +24,6 @@ clap = { workspace = true }
 
 # Config
 config = { workspace = true }
-toml = { workspace = true }
-serde = { workspace = true }
 
 # Environment
 dotenvy = { workspace = true }

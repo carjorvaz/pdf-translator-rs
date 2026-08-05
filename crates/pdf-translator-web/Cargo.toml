@@ -30,7 +30,6 @@ askama_web = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
-serde_json = { workspace = true }
 
 # Environment
 dotenvy = { workspace = true }
@@ -46,7 +45,6 @@ tracing-subscriber = { workspace = true }
 # Misc
 uuid = { workspace = true }
 bytes = { workspace = true }
-mime_guess = { workspace = true }
 tempfile = { workspace = true }
 
 # Multipart uploads
@@ -54,7 +52,6 @@ axum-extra = { version = "0.10", features = ["multipart"] }
 
 # SSE streaming
 async-stream = "0.3"
-tokio-stream = "0.1"
 futures = "0.3"
 
 # CLI

@@ -12,9 +12,10 @@ use axum::{
 };
 use futures::stream::Stream;
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tracing::error;
 
 use crate::helpers::{OptionExt, ResultExt, RouteResult};
@@ -27,6 +28,45 @@ enum BatchPage {
     Wait,
     Claimed(PageClaim, StagedPage),
     Stale,
+}
+
+/// Global cap on concurrent paid translation work across all sessions.
+///
+/// Every translate-all worker holds one permit for the duration of a single
+/// `translate_page` call; workers that cannot acquire a permit queue on
+/// `acquire().await`. N = 4 bounds worst-case paid API concurrency while
+/// still letting a few batches make progress in parallel. A lone batch is
+/// unaffected because it never holds more than one permit at a time.
+static TRANSLATE_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(4)));
+
+/// Drop guard that guarantees a translate-all job never stays `Running`.
+///
+/// Every explicit exit path in the worker already moves the job to a
+/// terminal state (`mark_succeeded`, `set_error`, or `cancel`) before
+/// returning. This guard is the safety net for the paths that do not —
+/// most importantly a panic in the worker task, which would otherwise leave
+/// the session pinned with an active job and permanently block new batches.
+/// The session status is derived from the job's state (`active_job`), so
+/// moving the job to `Failed` is what resets the session; that transition
+/// is harmless when the session was already deleted, which also makes the
+/// guard tolerant of a missing session.
+struct TranslateWorkerGuard {
+    session_id: String,
+    job: Arc<TranslateJob>,
+}
+
+impl Drop for TranslateWorkerGuard {
+    fn drop(&mut self) {
+        if self.job.is_active() {
+            self.job
+                .set_error("Batch translation stopped unexpectedly; please retry".to_string());
+            error!(
+                session_id = %self.session_id,
+                "translate-all worker terminated before finishing; job marked failed"
+            );
+        }
+    }
 }
 
 pub async fn start_translate_all(
@@ -67,6 +107,17 @@ pub async fn start_translate_all(
     let session_id_clone = session_id.clone();
     let job_clone = Arc::clone(&job);
     tokio::spawn(async move {
+        // The job was installed (set) under the session lock before the
+        // spawn, so two POSTs cannot both start paid work. This guard
+        // guarantees it is cleared on every exit path — normal completion,
+        // error returns, early returns, and panics all move the job out of
+        // `Running` (via the explicit transitions below or via the guard's
+        // Drop), so a worker can never leave the session pinned forever.
+        let _worker_guard = TranslateWorkerGuard {
+            session_id: session_id_clone.clone(),
+            job: Arc::clone(&job_clone),
+        };
+
         let translator = match state_clone.create_translator(&settings) {
             Ok(translator) => translator,
             Err(error) => {
@@ -126,7 +177,24 @@ pub async fn start_translate_all(
                 continue;
             };
 
-            let translated = match translator.translate_page(&document, page).await {
+            let translated_result = {
+                // Hold a global permit only for the paid translate call;
+                // it is released as soon as this block ends.
+                #[allow(clippy::expect_used)] // Module-level semaphore is never closed.
+                let _permit = TRANSLATE_SEMAPHORE
+                    .acquire()
+                    .await
+                    .expect("translation semaphore is never closed");
+
+                if !job_clone.is_active() {
+                    // Cancelled or superseded while queued for a permit:
+                    // stop without spending a paid translation call.
+                    return;
+                }
+
+                translator.translate_page(&document, page).await
+            };
+            let translated = match translated_result {
                 Ok(result) => result,
                 Err(error) => {
                     if let Some(session) = state_clone.get_session(&session_id_clone).await {

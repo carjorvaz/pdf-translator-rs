@@ -230,13 +230,17 @@ impl<'a> PageRenderer<'a> {
             });
         }
 
-        // Match MuPDF's fz_round_rect so reported dimensions equal the raster.
+        // Match MuPDF's fz_round_rect (1.22.2) so reported dimensions equal
+        // the raster: it floors/ceils with a 0.001 epsilon, then intersects
+        // the result with fz_make_rect(-(1<<24), -(1<<24), (1<<24), (1<<24))
+        // — MuPDF clamps rounded coordinates to ±(1 << 24), its 8.24
+        // fixed-point raster range, not to the ±2^31 i32 bound.
         let left = (scaled[0] + 0.001).floor();
         let top = (scaled[1] + 0.001).floor();
         let right = (scaled[2] - 0.001).ceil();
         let bottom = (scaled[3] - 0.001).ceil();
-        let min = -2_147_483_648.0_f32;
-        let max = 2_147_483_648.0_f32;
+        let min = -16_777_216.0_f32; // -(1 << 24)
+        let max = 16_777_216.0_f32; // (1 << 24)
         if [left, top, right, bottom]
             .iter()
             .any(|&coordinate| coordinate < min || coordinate >= max)

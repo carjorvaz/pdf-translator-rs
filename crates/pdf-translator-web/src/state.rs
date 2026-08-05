@@ -1,12 +1,12 @@
 use anyhow::Result;
 use pdf_translator_core::{
-    AppConfig, DEFAULT_SOURCE_LANG, DEFAULT_TARGET_LANG, DEFAULT_TEXT_COLOR, Lang, PdfDocument,
-    PdfTranslator, TextColor, TranslationCache, TranslatorConfig,
+    AppConfig, DEFAULT_SOURCE_LANG, DEFAULT_TARGET_LANG, DEFAULT_TEXT_COLOR, FontRegistry, Lang,
+    LanguageOption, PdfDocument, PdfTranslator, TextColor, TranslationCache,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock, Weak};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, RwLock as StdRwLock, Weak};
+use std::time::Instant;
 use thiserror::Error;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -16,6 +16,8 @@ use crate::page_store::{OutputBudget, OutputReservation, PageStore, StagedPage};
 pub const MAX_SESSIONS: usize = 16;
 pub const MAX_RETAINED_SOURCE_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_RETAINED_TRANSLATED_BYTES: usize = 512 * 1024 * 1024;
+/// Idle threshold for `cleanup_old_sessions`, in milliseconds (one hour).
+const MAX_SESSION_IDLE_MILLIS: u64 = 3_600_000;
 
 #[derive(Debug, Error)]
 pub enum CreateSessionError {
@@ -54,18 +56,42 @@ impl PageClaim {
     }
 }
 
+/// Monotonic epoch shared by every session's last-activity stamp, so the
+/// expiry sweep compares values from a single time base.
+static ACTIVITY_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Current time in monotonic milliseconds since process start.
+fn activity_now_millis() -> u64 {
+    u64::try_from(ACTIVITY_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 pub struct Session {
     pub document: PdfDocument,
     pub original_filename: String,
     pub page_store: PageStore,
     pub settings: SessionSettings,
-    pub last_activity: Instant,
+    /// Last recorded activity, in monotonic milliseconds since process
+    /// start. Updated lock-free per request; the expiry sweep compares it
+    /// against `MAX_SESSION_IDLE_MILLIS`.
+    pub last_activity: AtomicU64,
     pub settings_generation: u64,
     pub translate_job: Option<Arc<TranslateJob>>,
     in_flight: HashMap<usize, Weak<ClaimLease>>,
 }
 
 impl Session {
+    /// Record activity now (lock-free, relaxed ordering).
+    pub fn touch_activity(&self) {
+        self.last_activity
+            .store(activity_now_millis(), Ordering::Relaxed);
+    }
+
+    /// Monotonic milliseconds since process start of the last recorded
+    /// activity.
+    pub fn last_activity_millis(&self) -> u64 {
+        self.last_activity.load(Ordering::Relaxed)
+    }
+
     pub fn claim_page(&mut self, page: usize) -> Option<PageClaim> {
         if self
             .in_flight
@@ -285,20 +311,26 @@ pub struct AppState {
     output_budget: Arc<OutputBudget>,
     pub config: AppConfig,
     cache: TranslationCache,
+    font_registry: FontRegistry,
+    pub target_languages: Vec<LanguageOption>,
 }
 
 impl AppState {
-    pub fn new(api_base: String, api_key: Option<String>, model: String) -> Result<Self> {
-        let config = AppConfig {
-            translator: TranslatorConfig::new(api_base, api_key, model),
-            ..Default::default()
-        };
+    pub fn with_config(config: AppConfig) -> Result<Self> {
+        let font_registry = FontRegistry::from_config(&config)
+            .map_err(|e| anyhow::anyhow!("Failed to validate optional font packs: {e}"))?;
+        font_registry
+            .validate_target_language(&config.target_lang)
+            .map_err(|e| anyhow::anyhow!("Invalid default target language: {e}"))?;
+        let target_languages = font_registry.available_target_languages();
         let cache = TranslationCache::new(&config.cache)
             .map_err(|e| anyhow::anyhow!("Failed to initialize translation cache: {e}"))?;
         Ok(Self {
             sessions: RwLock::new(HashMap::new()),
             output_budget: Arc::new(OutputBudget::new(MAX_RETAINED_TRANSLATED_BYTES)),
             config,
+            target_languages,
+            font_registry,
             cache,
         })
     }
@@ -328,15 +360,20 @@ impl AppState {
 
         let page_store = PageStore::new().map_err(CreateSessionError::PageStore)?;
         let id = Uuid::new_v4();
-        let now = Instant::now();
         sessions.insert(
             id,
             Session {
                 document: doc,
                 original_filename: filename,
                 page_store,
-                settings: SessionSettings::default(),
-                last_activity: now,
+                settings: SessionSettings {
+                    source_lang: self.config.source_lang.clone(),
+                    target_lang: self.config.target_lang.clone(),
+                    text_color: self.config.text_color,
+                    view_mode: ViewMode::default(),
+                    auto_translate: false,
+                },
+                last_activity: AtomicU64::new(activity_now_millis()),
                 settings_generation: 0,
                 translate_job: None,
                 in_flight: HashMap::new(),
@@ -357,8 +394,8 @@ impl AppState {
 
     pub async fn get_session(&self, id: &str) -> Option<SessionRef<'_>> {
         let uuid = Uuid::parse_str(id).ok()?;
-        let mut sessions = self.sessions.write().await;
-        sessions.get_mut(&uuid)?.last_activity = Instant::now();
+        let sessions = self.sessions.read().await;
+        sessions.get(&uuid)?.touch_activity();
         drop(sessions);
         Some(SessionRef {
             id: uuid,
@@ -371,16 +408,19 @@ impl AppState {
         config.source_lang = settings.source_lang.clone();
         config.target_lang = settings.target_lang.clone();
         config.text_color = settings.text_color;
-        PdfTranslator::with_cache(config, self.cache.clone())
-            .map_err(|e| anyhow::anyhow!("Failed to create translator: {e}"))
+        PdfTranslator::with_cache_and_font_registry(
+            config,
+            self.cache.clone(),
+            self.font_registry.clone(),
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to create translator: {e}"))
     }
 
     pub async fn cleanup_old_sessions(&self) {
         let mut sessions = self.sessions.write().await;
-        let now = Instant::now();
-        let max_age = Duration::from_secs(3600);
+        let now = activity_now_millis();
         sessions.retain(|_, session| {
-            now.duration_since(session.last_activity) < max_age
+            now.saturating_sub(session.last_activity_millis()) < MAX_SESSION_IDLE_MILLIS
                 || session.active_job()
                 || session.has_active_claims()
         });
@@ -393,10 +433,14 @@ pub struct SessionRef<'a> {
 }
 
 impl SessionRef<'_> {
-    /// Commit a claim while holding the application-wide session lock.
+    /// Commit a claim. The validator and claim check gate the commit under
+    /// the session lock; the durable publication (synchronous rename +
+    /// fsync) runs with the lock released; the current-page replacement and
+    /// claim release are one transition under the lock again.
     ///
-    /// The validator, claim check, durable publication, current-page
-    /// replacement, and claim release are one state transition.
+    /// While the session is detached for the disk phase, concurrent requests
+    /// observe it as missing and fail closed (commit returns `None`), so a
+    /// page can never be published twice.
     pub(crate) async fn commit_claimed_page<F>(
         &self,
         claim: &PageClaim,
@@ -406,30 +450,55 @@ impl SessionRef<'_> {
     where
         F: FnOnce(&Session) -> bool,
     {
+        // Gate under the lock: validate the claim and the commit predicate
+        // against the live session, then detach the session so its page
+        // store can be used for the disk phase without holding the global
+        // lock.
         let mut sessions = self.state.sessions.write().await;
-        let Some(session) = sessions.get_mut(&self.id) else {
+        let Some(mut session) = sessions.remove(&self.id) else {
             return Ok(None);
         };
-        if !session.claim_is_current(claim) || !can_commit(session) {
+        if !session.claim_is_current(claim) || !can_commit(&session) {
             session.release_claim(claim);
+            sessions.insert(self.id, session);
             return Ok(None);
         }
-
-        let result = (|| {
-            let published = session
-                .page_store
-                .publish_staged(claim.page(), staged)
-                .map_err(CommitPageError::Publish)?;
-            let version = published.version();
-            session
-                .page_store
-                .mark_published(published)
-                .map_err(CommitPageError::Publish)?;
-            Ok(Some(version))
-        })();
-        session.release_claim(claim);
         drop(sessions);
-        result
+
+        // Disk phase (no lock held): synchronous rename plus directory
+        // fsync. The caller still holds the claim Arc, so the detached
+        // session remains visible to the expiry sweep as active.
+        let published = match session.page_store.publish_staged(claim.page(), staged) {
+            Ok(published) => published,
+            Err(error) => {
+                session.release_claim(claim);
+                let mut sessions = self.state.sessions.write().await;
+                sessions.entry(self.id).or_insert(session);
+                // Release the write lock before constructing the error and
+                // unwinding, so the global session map is not held during it.
+                drop(sessions);
+                return Err(CommitPageError::Publish(error));
+            }
+        };
+        let version = published.version();
+
+        // Install phase (lock re-acquired): make the durable page current
+        // and release the claim as one transition.
+        let mut sessions = self.state.sessions.write().await;
+        if sessions.contains_key(&self.id) {
+            // The session was replaced while we were detached; treat it as
+            // vanished. Dropping `session` and `published` removes the
+            // durable file and releases the output reservation.
+            return Ok(None);
+        }
+        let installed = session
+            .page_store
+            .mark_published(published)
+            .map_err(CommitPageError::Publish);
+        session.release_claim(claim);
+        sessions.insert(self.id, session);
+        drop(sessions);
+        installed.map(|()| Some(version))
     }
 
     pub async fn with_session<F, R>(&self, f: F) -> Option<R>
@@ -467,7 +536,7 @@ mod tests {
             original_filename: "test.pdf".to_string(),
             page_store: PageStore::new().unwrap(),
             settings: SessionSettings::default(),
-            last_activity: Instant::now(),
+            last_activity: AtomicU64::new(activity_now_millis()),
             settings_generation: 0,
             translate_job: None,
             in_flight: HashMap::new(),
@@ -483,13 +552,44 @@ mod tests {
             },
             ..Default::default()
         };
-        let cache = TranslationCache::new(&config.cache).unwrap();
-        AppState {
-            sessions: RwLock::new(HashMap::new()),
-            output_budget: Arc::new(OutputBudget::new(MAX_RETAINED_TRANSLATED_BYTES)),
-            config,
-            cache,
-        }
+        AppState::with_config(config).unwrap()
+    }
+
+    #[test]
+    fn repeated_translators_reuse_startup_font_snapshot_after_file_removal() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pdf-translator-core/tests/fixtures/fonts/NotoSansDevanagari-Regular.ttf");
+        let bytes = std::fs::read(fixture).unwrap();
+        let mut installed = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut installed, &bytes).unwrap();
+        let installed_path = installed.path().to_path_buf();
+        let config = AppConfig {
+            target_lang: Lang::new("hi"),
+            font_packs: vec![pdf_translator_core::FontPackConfig {
+                kind: pdf_translator_core::FontPackKind::NotoSansDevanagari,
+                path: installed_path.clone(),
+            }],
+            cache: pdf_translator_core::config::CacheConfig {
+                memory_enabled: true,
+                disk_enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let state = AppState::with_config(config).unwrap();
+        installed.close().unwrap();
+        assert!(!installed_path.exists());
+
+        let mut settings = SessionSettings {
+            target_lang: Lang::new("hi"),
+            text_color: TextColor::black(),
+            ..Default::default()
+        };
+        state.create_translator(&settings).unwrap();
+        settings.text_color = TextColor::blue();
+        state.create_translator(&settings).unwrap();
+        settings.target_lang = Lang::new("en");
+        state.create_translator(&settings).unwrap();
     }
 
     #[test]

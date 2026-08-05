@@ -19,7 +19,6 @@ serde_json = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 
 # PDF processing
 mupdf = { workspace = true }
@@ -39,19 +38,22 @@ toml = { workspace = true }
 
 # Async utilities
 async-trait = { workspace = true }
-futures = { workspace = true }
 
 # Logging
 tracing = { workspace = true }
 
 # Misc
 md5 = { workspace = true }
-uuid = { workspace = true }
+sha2 = { workspace = true }
 bytes = { workspace = true }
-urlencoding = { workspace = true }
 
 # Font handling
 skrifa = { workspace = true }
+unicode-segmentation = { workspace = true }
+harfrust = { workspace = true }
+unicode-bidi = { workspace = true }
+unicode-linebreak = { workspace = true }
+unicode-script = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

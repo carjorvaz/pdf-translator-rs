@@ -88,13 +88,15 @@ pub async fn download_pdf(
         .await
         .or_not_found("Session not found")?;
 
-    // Snapshot immutable, versioned pages and the display name while holding the
-    // session lock. The Arc handles keep every backing file alive through all
-    // reads and PDF processing after releasing the lock.
-    let (page_snapshots, filename) = session_ref
+    // Snapshot immutable, versioned pages, the source page count, and the
+    // display name while holding the session lock. The Arc handles keep every
+    // backing file alive through all reads and PDF processing after releasing
+    // the lock.
+    let (page_snapshots, page_count, filename) = session_ref
         .with_session(|session| {
             (
                 session.page_store.all_page_snapshots(),
+                session.document.page_count(),
                 session.original_filename.clone(),
             )
         })
@@ -105,6 +107,31 @@ pub async fn download_pdf(
         return Err((
             StatusCode::BAD_REQUEST,
             "No pages translated yet".to_string(),
+        ));
+    }
+
+    // Only pages with a published translation appear in the snapshots, so a
+    // partially translated session would otherwise produce a combined PDF that
+    // silently drops and misnumbers the missing pages. Refuse to serve it.
+    let available: Vec<usize> = page_snapshots
+        .iter()
+        .map(|page_snapshot| page_snapshot.page())
+        .collect();
+    let missing: Vec<usize> = (0..page_count)
+        .filter(|page| !available.contains(page))
+        .collect();
+    if !missing.is_empty() {
+        let missing_list = missing
+            .iter()
+            .map(|page| (page + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "Translation incomplete: page(s) {missing_list} of {page_count} \
+                 are not translated yet. Finish translating before downloading."
+            ),
         ));
     }
 

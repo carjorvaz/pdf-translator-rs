@@ -8,7 +8,8 @@ use axum::{
     response::Response,
 };
 use pdf_translator_core::{PdfDocument, render_page, render_page_webp};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use tokio::sync::Semaphore;
 
 use super::{PageImageQuery, PageViewQuery, page_index, prefetch_links};
 use crate::helpers::{OptionExt, ResultExt, RouteResult, validate_page};
@@ -16,6 +17,15 @@ use crate::state::{AppState, ViewMode};
 use crate::templates::{ViewModeTemplate, ViewerFragmentTemplate};
 
 const IMAGE_VARY: &str = "Accept, DPR, Sec-CH-DPR";
+
+/// Global cap on concurrent page-image renders.
+///
+/// Each render allocates a full RGBA raster (up to ~128 MiB at 2x DPR on a
+/// large page) plus parser/encoder scratch, so unbounded parallel renders
+/// would be a memory/CPU DoS on the loopback service. Two permits bound
+/// worst-case resident render memory to a few hundred MiB while keeping page
+/// flips snappy for a personal tool.
+static RENDER_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
 
 fn requested_view_mode(mode: Option<&str>, default: ViewMode) -> RouteResult<ViewMode> {
     match mode {
@@ -170,6 +180,11 @@ pub async fn get_page_image(
 
             // Translated PDFs contain one page. Parsing and rendering remain
             // off the async executor because both are CPU-bound.
+            // Wait for a render slot first (see RENDER_SEMAPHORE); no session
+            // lock is held at this point, so a saturated semaphore just parks
+            // this request until a slot frees up. The guard drops when the
+            // render (and the response build) is done.
+            let _permit = RENDER_SEMAPHORE.acquire().await.or_internal_error()?;
             let image_data = tokio::task::spawn_blocking(move || {
                 let doc = PdfDocument::from_bytes(pdf_bytes)?;
                 if use_webp {
@@ -227,6 +242,10 @@ pub async fn get_page_image(
         .with_session(|s| s.document.clone())
         .await
         .or_not_found("Session not found")?;
+    // Wait for a render slot (see RENDER_SEMAPHORE) before the CPU-bound
+    // render; no session lock is held here. The guard drops once the
+    // response is built, releasing the slot for the next request.
+    let _permit = RENDER_SEMAPHORE.acquire().await.or_internal_error()?;
     let image_data = tokio::task::spawn_blocking(move || {
         if use_webp {
             render_page_webp(&doc, page, scale)

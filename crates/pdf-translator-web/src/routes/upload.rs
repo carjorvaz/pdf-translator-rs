@@ -16,6 +16,17 @@ use crate::UPLOAD_BODY_LIMIT;
 use crate::helpers::{ResultExt, RouteResult};
 use crate::state::{AppState, CreateSessionError};
 
+/// Replace control characters (CR/LF, ESC, DEL, ...) with `_` so that
+/// attacker-controlled values - e.g. upload filenames - cannot inject fake
+/// log records or ANSI escape sequences into the tracing output. Only the
+/// logged copy is sanitized; the stored filename is left untouched.
+fn sanitize_for_log(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect()
+}
+
 fn public_multipart_error(error: &MultipartError) -> (StatusCode, String) {
     let status = error.status();
     error!("Failed to read multipart upload: {error}");
@@ -100,7 +111,9 @@ pub async fn upload_pdf(
 
             info!(
                 "Created session {} for {} ({} pages)",
-                session_id, filename, page_count
+                session_id,
+                sanitize_for_log(&filename),
+                page_count
             );
 
             // POST-Redirect-GET pattern
@@ -128,4 +141,23 @@ pub async fn upload_pdf(
     }
 
     Err((StatusCode::BAD_REQUEST, "No file uploaded".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_for_log;
+
+    #[test]
+    fn sanitize_for_log_replaces_control_characters() {
+        assert_eq!(
+            sanitize_for_log("evil\u{1b}name\r\n.pdf"),
+            "evil_name__.pdf"
+        );
+        assert_eq!(sanitize_for_log("résumé 2026.pdf"), "résumé 2026.pdf");
+        assert!(
+            !sanitize_for_log("a\r\nb\tc\u{7f}")
+                .chars()
+                .any(char::is_control)
+        );
+    }
 }

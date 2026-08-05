@@ -204,11 +204,8 @@ fn reject_input_alias(input: &Path, output: &Path) -> Result<()> {
 fn create_temp_output(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
+    // No explicit mode: the temp file gets the conventional default
+    // (0o666 & ~umask) via std::fs::File::create / OpenOptions on unix.
     options.open(path)
 }
 
@@ -240,6 +237,17 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("Failed to create temporary output in {}", parent.display()))?;
 
     let staged = (|| -> Result<()> {
+        // If the output file already exists, keep its permissions: copy its
+        // mode onto the temp file before the rename replaces it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            if let Ok(metadata) = std::fs::metadata(output) {
+                let mode = metadata.permissions().mode();
+                temp_file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+        }
         temp_file.write_all(bytes)?;
         temp_file.sync_all()?;
         Ok(())
@@ -284,7 +292,7 @@ async fn main() -> Result<()> {
     let mut config = if let Some(config_path) = &args.config {
         AppConfig::from_file(config_path).context("Failed to load config file")?
     } else {
-        AppConfig::load()
+        AppConfig::load().context("Failed to load config file")?
     };
 
     // Apply only values explicitly supplied by the CLI or its declared environment sources.
@@ -311,6 +319,10 @@ async fn main() -> Result<()> {
         config.cache.disk_enabled = false;
     }
 
+    // Core validation runs here before the input PDF or translation API is touched.
+    let translator =
+        PdfTranslator::new(config.clone()).context("Failed to initialize translator")?;
+
     let output_path = resolved_output_path(&args.input, args.output, &config.target_lang);
     reject_input_alias(&args.input, &output_path)?;
     // Load input PDF
@@ -333,10 +345,6 @@ async fn main() -> Result<()> {
     }
 
     info!("Translating {} pages", pages.len());
-
-    // Create translator
-    let translator =
-        PdfTranslator::new(config.clone()).context("Failed to initialize translator")?;
 
     // Setup progress bar
     #[allow(clippy::cast_possible_truncation)]

@@ -1,0 +1,140 @@
+{
+  "dpi": 144,
+  "pages": [
+    {
+      "page": 0,
+      "width": 640,
+      "height": 440,
+      "regions": [
+        {
+          "name": "column-left",
+          "ink_bounds": [
+            21,
+            51,
+            155,
+            75
+          ],
+          "ink_pixels": 901,
+          "background_rgb": null
+        },
+        {
+          "name": "column-center",
+          "ink_bounds": [
+            270,
+            51,
+            371,
+            70
+          ],
+          "ink_pixels": 651,
+          "background_rgb": null
+        },
+        {
+          "name": "column-right",
+          "ink_bounds": [
+            561,
+            51,
+            619,
+            75
+          ],
+          "ink_pixels": 468,
+          "background_rgb": null
+        },
+        {
+          "name": "vertical-overflow",
+          "ink_bounds": [
+            20,
+            188,
+            273,
+            214
+          ],
+          "ink_pixels": 1437,
+          "background_rgb": null
+        },
+        {
+          "name": "colored-background",
+          "ink_bounds": [
+            405,
+            193,
+            554,
+            209
+          ],
+          "ink_pixels": 712,
+          "background_rgb": [
+            198,
+            168,
+            122
+          ]
+        },
+        {
+          "name": "illustrated-fallback",
+          "ink_bounds": [
+            351,
+            355,
+            566,
+            373
+          ],
+          "ink_pixels": 1432,
+          "background_rgb": [
+            255,
+            255,
+            255
+          ]
+        }
+      ]
+    },
+    {
+      "page": 1,
+      "width": 440,
+      "height": 640,
+      "regions": [
+        {
+          "name": "rotation-90",
+          "ink_bounds": [
+            130,
+            63,
+            299,
+            87
+          ],
+          "ink_pixels": 1120,
+          "background_rgb": null
+        }
+      ]
+    },
+    {
+      "page": 2,
+      "width": 640,
+      "height": 440,
+      "regions": [
+        {
+          "name": "rotation-180",
+          "ink_bounds": [
+            318,
+            75,
+            439,
+            99
+          ],
+          "ink_pixels": 813,
+          "background_rgb": null
+        }
+      ]
+    },
+    {
+      "page": 3,
+      "width": 440,
+      "height": 640,
+      "regions": [
+        {
+          "name": "rotation-270",
+          "ink_bounds": [
+            40,
+            65,
+            183,
+            87
+          ],
+          "ink_pixels": 814,
+          "background_rgb": null
+        }
+      ]
+    }
+  ]
+}
