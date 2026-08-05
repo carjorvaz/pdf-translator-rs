@@ -1,16 +1,18 @@
 use anyhow::Result;
+use axum::http::StatusCode;
 use pdf_translator_core::{
-    AppConfig, DEFAULT_SOURCE_LANG, DEFAULT_TARGET_LANG, DEFAULT_TEXT_COLOR, FontRegistry, Lang,
-    LanguageOption, PdfDocument, PdfTranslator, TextColor, TranslationCache,
+    AppConfig, DEFAULT_SOURCE_LANG, DEFAULT_TARGET_LANG, FontRegistry, Lang, LanguageOption,
+    PdfDocument, PdfTranslator, TextColor, TranslationCache,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, RwLock as StdRwLock, Weak};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
+use crate::helpers::RouteResult;
 use crate::page_store::{OutputBudget, OutputReservation, PageStore, StagedPage};
 
 pub const MAX_SESSIONS: usize = 16;
@@ -37,32 +39,28 @@ pub enum CommitPageError {
     Publish(#[source] std::io::Error),
 }
 
-#[derive(Clone, Debug)]
-pub struct PageClaim(Arc<ClaimLease>);
-
-#[derive(Debug)]
-struct ClaimLease {
+/// A claim on a single session page, taken before translating it so two
+/// requests cannot translate the same page concurrently.
+///
+/// Claims are plain value tokens: `Session::claim_is_current` accepts a
+/// token while the session still holds an active claim for the same page
+/// with the same generation. `invalidate_translations` bumps the session
+/// generation and clears every active claim, so in-flight tokens fail the
+/// check.
+#[derive(Clone, Copy, Debug)]
+pub struct PageClaim {
     page: usize,
     generation: u64,
 }
 
 impl PageClaim {
-    pub fn page(&self) -> usize {
-        self.0.page
+    pub const fn page(&self) -> usize {
+        self.page
     }
 
-    pub fn generation(&self) -> u64 {
-        self.0.generation
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
-}
-
-/// Monotonic epoch shared by every session's last-activity stamp, so the
-/// expiry sweep compares values from a single time base.
-static ACTIVITY_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-/// Current time in monotonic milliseconds since process start.
-fn activity_now_millis() -> u64 {
-    u64::try_from(ACTIVITY_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 pub struct Session {
@@ -70,65 +68,45 @@ pub struct Session {
     pub original_filename: String,
     pub page_store: PageStore,
     pub settings: SessionSettings,
-    /// Last recorded activity, in monotonic milliseconds since process
-    /// start. Updated lock-free per request; the expiry sweep compares it
-    /// against `MAX_SESSION_IDLE_MILLIS`.
-    pub last_activity: AtomicU64,
+    /// Last recorded activity. Read and written only under the session
+    /// lock; the expiry sweep compares it against `MAX_SESSION_IDLE_MILLIS`.
+    last_activity: Instant,
     pub settings_generation: u64,
     pub translate_job: Option<Arc<TranslateJob>>,
-    in_flight: HashMap<usize, Weak<ClaimLease>>,
+    /// Active page claims: page -> generation held when the claim was taken.
+    /// All claim state is guarded by the session lock.
+    claims: HashMap<usize, u64>,
 }
 
 impl Session {
-    /// Record activity now (lock-free, relaxed ordering).
-    pub fn touch_activity(&self) {
-        self.last_activity
-            .store(activity_now_millis(), Ordering::Relaxed);
-    }
-
-    /// Monotonic milliseconds since process start of the last recorded
-    /// activity.
-    pub fn last_activity_millis(&self) -> u64 {
-        self.last_activity.load(Ordering::Relaxed)
+    /// Record activity now. Called under the session lock on every lookup.
+    pub fn touch_activity(&mut self) {
+        self.last_activity = Instant::now();
     }
 
     pub fn claim_page(&mut self, page: usize) -> Option<PageClaim> {
-        if self
-            .in_flight
-            .get(&page)
-            .is_some_and(|claim| claim.strong_count() != 0)
-        {
+        if self.claims.contains_key(&page) {
             return None;
         }
-        let claim = PageClaim(Arc::new(ClaimLease {
-            page,
-            generation: self.settings_generation,
-        }));
-        self.in_flight.insert(page, Arc::downgrade(&claim.0));
-        Some(claim)
+        let generation = self.settings_generation;
+        self.claims.insert(page, generation);
+        Some(PageClaim { page, generation })
     }
 
     pub fn claim_is_current(&self, claim: &PageClaim) -> bool {
-        self.settings_generation == claim.generation()
-            && self
-                .in_flight
-                .get(&claim.page())
-                .and_then(Weak::upgrade)
-                .is_some_and(|active| Arc::ptr_eq(&active, &claim.0))
+        self.claims.get(&claim.page()) == Some(&claim.generation())
     }
 
     pub fn release_claim(&mut self, claim: &PageClaim) -> bool {
         if !self.claim_is_current(claim) {
             return false;
         }
-        self.in_flight.remove(&claim.page());
+        self.claims.remove(&claim.page());
         true
     }
 
     pub fn has_active_claims(&self) -> bool {
-        self.in_flight
-            .values()
-            .any(|claim| claim.strong_count() != 0)
+        !self.claims.is_empty()
     }
 
     pub fn active_job(&self) -> bool {
@@ -148,7 +126,7 @@ impl Session {
     pub fn invalidate_translations(&mut self) {
         self.settings_generation = self.settings_generation.wrapping_add(1);
         self.page_store.clear();
-        self.in_flight.clear();
+        self.claims.clear();
         if let Some(job) = self.translate_job.take() {
             job.set_error("Translation cancelled because settings changed".to_string());
         }
@@ -259,6 +237,25 @@ impl ViewMode {
     pub const fn is_translated_only(self) -> bool {
         matches!(self, Self::TranslatedOnly)
     }
+
+    /// Parse a `?mode=` query value. `None` falls back to `default`; any
+    /// unrecognized value is a client error.
+    pub fn from_query(value: Option<&str>, default: Self) -> RouteResult<Self> {
+        match value {
+            Some("both") => Ok(Self::Both),
+            Some("translated") => Ok(Self::TranslatedOnly),
+            Some(_) => Err((StatusCode::BAD_REQUEST, "Invalid view mode".to_string())),
+            None => Ok(default),
+        }
+    }
+
+    /// Stable `?mode=` query value (inverse of `from_query`).
+    pub const fn query_value(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::TranslatedOnly => "translated",
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -299,7 +296,7 @@ impl Default for SessionSettings {
         Self {
             source_lang: Lang::new(DEFAULT_SOURCE_LANG),
             target_lang: Lang::new(DEFAULT_TARGET_LANG),
-            text_color: TextColor::from_name(DEFAULT_TEXT_COLOR).unwrap_or_default(),
+            text_color: TextColor::default(),
             view_mode: ViewMode::default(),
             auto_translate: false,
         }
@@ -307,7 +304,7 @@ impl Default for SessionSettings {
 }
 
 pub struct AppState {
-    sessions: RwLock<HashMap<Uuid, Session>>,
+    sessions: RwLock<HashMap<Uuid, Arc<Mutex<Session>>>>,
     output_budget: Arc<OutputBudget>,
     pub config: AppConfig,
     cache: TranslationCache,
@@ -348,7 +345,13 @@ impl AppState {
         let retained = sessions
             .values()
             .try_fold(0usize, |sum, session| {
-                sum.checked_add(session.document.bytes().len())
+                // A locked session is mid-commit; skip it (same rule as
+                // cleanup_old_sessions). This can under-count by one in-flight
+                // session's bytes, which only softens a memory ceiling.
+                let Ok(guard) = session.try_lock() else {
+                    return Ok::<_, usize>(sum);
+                };
+                Ok(sum.saturating_add(guard.document.bytes().len()))
             })
             .unwrap_or(usize::MAX);
         if retained
@@ -362,7 +365,7 @@ impl AppState {
         let id = Uuid::new_v4();
         sessions.insert(
             id,
-            Session {
+            Arc::new(Mutex::new(Session {
                 document: doc,
                 original_filename: filename,
                 page_store,
@@ -373,11 +376,11 @@ impl AppState {
                     view_mode: ViewMode::default(),
                     auto_translate: false,
                 },
-                last_activity: AtomicU64::new(activity_now_millis()),
+                last_activity: Instant::now(),
                 settings_generation: 0,
                 translate_job: None,
-                in_flight: HashMap::new(),
-            },
+                claims: HashMap::new(),
+            })),
         );
         drop(sessions);
         Ok(id.to_string())
@@ -394,9 +397,8 @@ impl AppState {
 
     pub async fn get_session(&self, id: &str) -> Option<SessionRef<'_>> {
         let uuid = Uuid::parse_str(id).ok()?;
-        let sessions = self.sessions.read().await;
-        sessions.get(&uuid)?.touch_activity();
-        drop(sessions);
+        let session = self.sessions.read().await.get(&uuid)?.clone();
+        session.lock().await.touch_activity();
         Some(SessionRef {
             id: uuid,
             state: self,
@@ -417,12 +419,17 @@ impl AppState {
     }
 
     pub async fn cleanup_old_sessions(&self) {
+        let idle_limit = Duration::from_millis(MAX_SESSION_IDLE_MILLIS);
         let mut sessions = self.sessions.write().await;
-        let now = activity_now_millis();
         sessions.retain(|_, session| {
-            now.saturating_sub(session.last_activity_millis()) < MAX_SESSION_IDLE_MILLIS
-                || session.active_job()
-                || session.has_active_claims()
+            let Ok(guard) = session.try_lock() else {
+                // The session lock is held right now: the session is in use,
+                // so it cannot be idle enough to evict.
+                return true;
+            };
+            guard.last_activity.elapsed() < idle_limit
+                || guard.active_job()
+                || guard.has_active_claims()
         });
     }
 }
@@ -433,14 +440,21 @@ pub struct SessionRef<'a> {
 }
 
 impl SessionRef<'_> {
-    /// Commit a claim. The validator and claim check gate the commit under
-    /// the session lock; the durable publication (synchronous rename +
-    /// fsync) runs with the lock released; the current-page replacement and
-    /// claim release are one transition under the lock again.
+    /// Clone the session's lock handle out of the map, so the map lock is
+    /// never held while awaiting the per-session lock.
+    async fn session_arc(&self) -> Option<Arc<Mutex<Session>>> {
+        self.state.sessions.read().await.get(&self.id).cloned()
+    }
+
+    /// Commit a claim. The whole commit — claim validation, the durable
+    /// publication (synchronous rename + directory fsync), and making the
+    /// page current — runs under the session's own lock, so no concurrent
+    /// request can observe the session in a half-committed state.
     ///
-    /// While the session is detached for the disk phase, concurrent requests
-    /// observe it as missing and fail closed (commit returns `None`), so a
-    /// page can never be published twice.
+    /// Returns `Ok(None)` when the session is gone or the claim/commit
+    /// predicate fails; the caller's staged page and reservation are dropped
+    /// with it. A page can never be published twice because the claim gates
+    /// every commit under the same lock.
     pub(crate) async fn commit_claimed_page<F>(
         &self,
         claim: &PageClaim,
@@ -450,71 +464,46 @@ impl SessionRef<'_> {
     where
         F: FnOnce(&Session) -> bool,
     {
-        // Gate under the lock: validate the claim and the commit predicate
-        // against the live session, then detach the session so its page
-        // store can be used for the disk phase without holding the global
-        // lock.
-        let mut sessions = self.state.sessions.write().await;
-        let Some(mut session) = sessions.remove(&self.id) else {
+        let Some(arc) = self.session_arc().await else {
             return Ok(None);
         };
+        let mut session = arc.lock().await;
         if !session.claim_is_current(claim) || !can_commit(&session) {
             session.release_claim(claim);
-            sessions.insert(self.id, session);
             return Ok(None);
         }
-        drop(sessions);
 
-        // Disk phase (no lock held): synchronous rename plus directory
-        // fsync. The caller still holds the claim Arc, so the detached
-        // session remains visible to the expiry sweep as active.
         let published = match session.page_store.publish_staged(claim.page(), staged) {
             Ok(published) => published,
             Err(error) => {
                 session.release_claim(claim);
-                let mut sessions = self.state.sessions.write().await;
-                sessions.entry(self.id).or_insert(session);
-                // Release the write lock before constructing the error and
-                // unwinding, so the global session map is not held during it.
-                drop(sessions);
                 return Err(CommitPageError::Publish(error));
             }
         };
         let version = published.version();
-
-        // Install phase (lock re-acquired): make the durable page current
-        // and release the claim as one transition.
-        let mut sessions = self.state.sessions.write().await;
-        if sessions.contains_key(&self.id) {
-            // The session was replaced while we were detached; treat it as
-            // vanished. Dropping `session` and `published` removes the
-            // durable file and releases the output reservation.
-            return Ok(None);
-        }
-        let installed = session
-            .page_store
-            .mark_published(published)
-            .map_err(CommitPageError::Publish);
+        let installed = session.page_store.mark_published(published);
         session.release_claim(claim);
-        sessions.insert(self.id, session);
-        drop(sessions);
-        installed.map(|()| Some(version))
+        drop(session);
+        installed.map_err(CommitPageError::Publish)?;
+        Ok(Some(version))
     }
 
     pub async fn with_session<F, R>(&self, f: F) -> Option<R>
     where
         F: FnOnce(&Session) -> R,
     {
-        let sessions = self.state.sessions.read().await;
-        sessions.get(&self.id).map(f)
+        let session = self.session_arc().await?;
+        let session = session.lock().await;
+        Some(f(&session))
     }
 
     pub async fn with_session_mut<F, R>(&self, f: F) -> Option<R>
     where
         F: FnOnce(&mut Session) -> R,
     {
-        let mut sessions = self.state.sessions.write().await;
-        sessions.get_mut(&self.id).map(f)
+        let session = self.session_arc().await?;
+        let mut session = session.lock().await;
+        Some(f(&mut session))
     }
 }
 
@@ -536,10 +525,10 @@ mod tests {
             original_filename: "test.pdf".to_string(),
             page_store: PageStore::new().unwrap(),
             settings: SessionSettings::default(),
-            last_activity: AtomicU64::new(activity_now_millis()),
+            last_activity: Instant::now(),
             settings_generation: 0,
             translate_job: None,
-            in_flight: HashMap::new(),
+            claims: HashMap::new(),
         }
     }
 
@@ -593,13 +582,13 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_page_claim_unblocks_cancelled_work() {
+    fn releasing_a_page_claim_unblocks_cancelled_work() {
         let mut session = test_session();
         let claim = session.claim_page(0).unwrap();
         assert!(session.has_active_claims());
         assert!(session.claim_page(0).is_none());
 
-        drop(claim);
+        assert!(session.release_claim(&claim));
         assert!(!session.has_active_claims());
         assert!(session.claim_page(0).is_some());
     }

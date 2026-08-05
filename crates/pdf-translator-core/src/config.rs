@@ -31,18 +31,6 @@ impl std::fmt::Display for Lang {
     }
 }
 
-impl From<&str> for Lang {
-    fn from(s: &str) -> Self {
-        Self(s.to_string())
-    }
-}
-
-impl From<String> for Lang {
-    fn from(s: String) -> Self {
-        Self(s)
-    }
-}
-
 /// Text color for translation overlay
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TextColor {
@@ -96,12 +84,6 @@ impl TextColor {
             (self.g.clamp(0.0, 1.0) * 255.0) as u8,
             (self.b.clamp(0.0, 1.0) * 255.0) as u8,
         )
-    }
-
-    /// Convert to CSS rgb() string
-    pub fn to_css(&self) -> String {
-        let (r, g, b) = self.to_rgb_bytes();
-        format!("rgb({r}, {g}, {b})")
     }
 }
 
@@ -172,23 +154,6 @@ pub struct TranslatorConfig {
         deserialize_with = "deserialize_retry_delay_ms"
     )]
     pub retry_delay_ms: u64,
-}
-
-impl TranslatorConfig {
-    /// Create a new translator config
-    pub fn new(
-        api_base: impl Into<String>,
-        api_key: Option<String>,
-        model: impl Into<String>,
-    ) -> Self {
-        Self {
-            api_base: api_base.into(),
-            api_key,
-            model: model.into(),
-            retry_count: default_retry_count(),
-            retry_delay_ms: default_retry_delay_ms(),
-        }
-    }
 }
 
 /// Upper bound for `retry_count`; larger values are clamped at load time.
@@ -343,30 +308,6 @@ pub struct AppConfig {
     /// Optional local font packs. No fonts are downloaded automatically.
     #[serde(default)]
     pub font_packs: Vec<FontPackConfig>,
-
-    /// PDF rendering scale factor (default: 2.0 for high DPI).
-    ///
-    /// Must be finite (NaN/inf are rejected at load time); other values are
-    /// clamped to `0.25..=4.0`.
-    #[serde(default = "default_render_scale")]
-    pub render_scale: f32,
-
-    /// Pages to load per batch in web UI
-    #[serde(default = "default_pages_per_load")]
-    pub pages_per_load: usize,
-}
-
-/// Lower bound for `render_scale`; smaller values are clamped at load time.
-const MIN_RENDER_SCALE: f32 = 0.25;
-/// Upper bound for `render_scale`; larger values are clamped at load time.
-const MAX_RENDER_SCALE: f32 = 4.0;
-
-const fn default_render_scale() -> f32 {
-    2.0
-}
-
-const fn default_pages_per_load() -> usize {
-    2
 }
 
 impl Default for AppConfig {
@@ -378,8 +319,6 @@ impl Default for AppConfig {
             translator: TranslatorConfig::default(),
             cache: CacheConfig::default(),
             font_packs: Vec::new(),
-            render_scale: default_render_scale(),
-            pages_per_load: default_pages_per_load(),
         }
     }
 }
@@ -403,7 +342,7 @@ impl AppConfig {
 
         let mut config: Self = toml::from_str(&content)
             .map_err(|e| crate::error::Error::ConfigLoad(format!("Failed to parse config: {e}")))?;
-        config.validate_and_normalize()?;
+        config.validate_and_normalize();
         config.resolve_font_pack_paths(path.parent().unwrap_or_else(|| std::path::Path::new("")));
         Ok(config)
     }
@@ -413,18 +352,10 @@ impl AppConfig {
     /// Returns `Err` when an existing config file fails to parse or validate.
     /// Defaults are used only when no config file is found.
     pub fn load() -> crate::error::Result<Self> {
-        Self::try_load()
-    }
-
-    /// Load from default locations (~/.config/pdf-translator/config.toml, ./config.toml).
-    ///
-    /// Returns `Err` when an existing config file fails to parse or validate.
-    /// Defaults are used only when no config file is found.
-    pub fn try_load() -> crate::error::Result<Self> {
         Self::try_load_from(crate::util::config_dir())
     }
 
-    /// Discovery shared by [`Self::try_load`]; `user_config_dir` is the
+    /// Discovery shared by [`Self::load`]; `user_config_dir` is the
     /// directory searched for `pdf-translator/config.toml`.
     fn try_load_from(user_config_dir: Option<PathBuf>) -> crate::error::Result<Self> {
         // Try user config
@@ -448,22 +379,13 @@ impl AppConfig {
         Ok(Self::default())
     }
 
-    /// Apply load-time validation and clamping so a typo in a config file cannot
-    /// produce degenerate runtime behavior (non-finite render scales, absurd
-    /// cache sizes). Returns `Err` for values that cannot be repaired.
-    fn validate_and_normalize(&mut self) -> crate::error::Result<()> {
-        if !self.render_scale.is_finite() {
-            return Err(crate::error::Error::ConfigInvalid {
-                field: "render_scale".to_string(),
-                reason: format!("must be a finite number, got {}", self.render_scale),
-            });
-        }
-        self.render_scale = self.render_scale.clamp(MIN_RENDER_SCALE, MAX_RENDER_SCALE);
+    /// Apply load-time clamping so a typo in a config file cannot produce
+    /// degenerate runtime behavior (absurd cache sizes).
+    fn validate_and_normalize(&mut self) {
         self.cache.memory_max_mb = self
             .cache
             .memory_max_mb
             .clamp(MIN_MEMORY_MAX_MB, MAX_MEMORY_MAX_MB);
-        Ok(())
     }
 
     /// Resolve relative font-pack paths against `base_dir` (the directory of the
@@ -474,19 +396,6 @@ impl AppConfig {
                 pack.path = base_dir.join(&pack.path);
             }
         }
-    }
-    /// Reject output languages that the PDF overlay renderer cannot produce.
-    ///
-    /// Source languages are intentionally unrestricted because they are consumed
-    /// by the translation backend rather than rendered into the output PDF.
-    pub fn validate_target_language(&self) -> crate::error::Result<()> {
-        crate::FontRegistry::from_config(self)?.validate_target_language(&self.target_lang)
-    }
-
-    /// Return built-in targets plus only the optional targets whose configured
-    /// files passed format, licensing, coverage, and shaping validation.
-    pub fn available_target_languages(&self) -> crate::error::Result<Vec<LanguageOption>> {
-        Ok(crate::FontRegistry::from_config(self)?.available_target_languages())
     }
 }
 
@@ -501,251 +410,195 @@ pub struct LanguageOption {
     pub flag: &'static str,
 }
 
+/// Canonical language data: every {code, name, flag} triple is defined exactly
+/// once here, and [`source_languages`], [`target_languages`], and
+/// [`optional_target`] are derived from it by filtering.
+///
+/// The table is ordered as the [`source_languages`] dropdown; the target
+/// dropdown order is preserved separately by [`TARGET_LANGUAGE_CODES`].
+#[derive(Clone, Copy)]
+struct LanguageEntry {
+    code: &'static str,
+    name: &'static str,
+    flag: &'static str,
+    /// `Some(label)` when this language is a pack-only optional target; `label`
+    /// is the text shown in the optional-target dropdown (it may differ from
+    /// `name`, e.g. "Chinese (Simplified, horizontal)").
+    optional_label: Option<&'static str>,
+}
+
+static ALL_LANGUAGES: &[LanguageEntry] = &[
+    LanguageEntry {
+        code: "fr",
+        name: "French",
+        flag: "🇫🇷",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "en",
+        name: "English",
+        flag: "🇬🇧",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "de",
+        name: "German",
+        flag: "🇩🇪",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "es",
+        name: "Spanish",
+        flag: "🇪🇸",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "it",
+        name: "Italian",
+        flag: "🇮🇹",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "pt",
+        name: "Portuguese",
+        flag: "🇵🇹",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "el",
+        name: "Greek",
+        flag: "🇬🇷",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "ru",
+        name: "Russian",
+        flag: "🇷🇺",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "uk",
+        name: "Ukrainian",
+        flag: "🇺🇦",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "bg",
+        name: "Bulgarian",
+        flag: "🇧🇬",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "ar",
+        name: "Arabic",
+        flag: "🇸🇦",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "he",
+        name: "Hebrew",
+        flag: "🇮🇱",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "fa",
+        name: "Persian",
+        flag: "🇮🇷",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "ur",
+        name: "Urdu",
+        flag: "🇵🇰",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "zh-CN",
+        name: "Chinese",
+        flag: "🇨🇳",
+        optional_label: Some("Chinese (Simplified, horizontal)"),
+    },
+    LanguageEntry {
+        code: "ja",
+        name: "Japanese",
+        flag: "🇯🇵",
+        optional_label: None,
+    },
+    LanguageEntry {
+        code: "hi",
+        name: "Hindi",
+        flag: "🇮🇳",
+        optional_label: Some("Hindi"),
+    },
+    LanguageEntry {
+        code: "th",
+        name: "Thai",
+        flag: "🇹🇭",
+        optional_label: Some("Thai"),
+    },
+    LanguageEntry {
+        code: "auto",
+        name: "Auto",
+        flag: "🔍",
+        optional_label: None,
+    },
+];
+
+/// Codes advertised as render targets, in [`target_languages`] dropdown order.
+static TARGET_LANGUAGE_CODES: &[&str] = &[
+    "en", "fr", "de", "es", "it", "pt", "el", "ru", "uk", "bg", "he", "fa", "ur", "ar",
+];
+
+/// Look up a language in the canonical table by code.
+fn lookup_language(code: &str) -> Option<LanguageEntry> {
+    ALL_LANGUAGES
+        .iter()
+        .find(|entry| entry.code == code)
+        .copied()
+}
+
 /// Languages available as translation source.
 /// Includes all languages since input encoding is handled by the translation API.
 pub fn source_languages() -> Vec<LanguageOption> {
-    vec![
-        LanguageOption {
-            code: "fr",
-            name: "French",
-            flag: "🇫🇷",
-        },
-        LanguageOption {
-            code: "en",
-            name: "English",
-            flag: "🇬🇧",
-        },
-        LanguageOption {
-            code: "de",
-            name: "German",
-            flag: "🇩🇪",
-        },
-        LanguageOption {
-            code: "es",
-            name: "Spanish",
-            flag: "🇪🇸",
-        },
-        LanguageOption {
-            code: "it",
-            name: "Italian",
-            flag: "🇮🇹",
-        },
-        LanguageOption {
-            code: "pt",
-            name: "Portuguese",
-            flag: "🇵🇹",
-        },
-        LanguageOption {
-            code: "el",
-            name: "Greek",
-            flag: "🇬🇷",
-        },
-        LanguageOption {
-            code: "ru",
-            name: "Russian",
-            flag: "🇷🇺",
-        },
-        LanguageOption {
-            code: "uk",
-            name: "Ukrainian",
-            flag: "🇺🇦",
-        },
-        LanguageOption {
-            code: "bg",
-            name: "Bulgarian",
-            flag: "🇧🇬",
-        },
-        LanguageOption {
-            code: "ar",
-            name: "Arabic",
-            flag: "🇸🇦",
-        },
-        LanguageOption {
-            code: "he",
-            name: "Hebrew",
-            flag: "🇮🇱",
-        },
-        LanguageOption {
-            code: "fa",
-            name: "Persian",
-            flag: "🇮🇷",
-        },
-        LanguageOption {
-            code: "ur",
-            name: "Urdu",
-            flag: "🇵🇰",
-        },
-        LanguageOption {
-            code: "zh-CN",
-            name: "Chinese",
-            flag: "🇨🇳",
-        },
-        LanguageOption {
-            code: "ja",
-            name: "Japanese",
-            flag: "🇯🇵",
-        },
-        LanguageOption {
-            code: "hi",
-            name: "Hindi",
-            flag: "🇮🇳",
-        },
-        LanguageOption {
-            code: "th",
-            name: "Thai",
-            flag: "🇹🇭",
-        },
-        LanguageOption {
-            code: "auto",
-            name: "Auto",
-            flag: "🔍",
-        },
-    ]
+    ALL_LANGUAGES
+        .iter()
+        .map(|entry| LanguageOption {
+            code: entry.code,
+            name: entry.name,
+            flag: entry.flag,
+        })
+        .collect()
 }
 
 /// Languages available as translation targets.
 /// Limited to scripts the bundled font and PDF renderer can render correctly.
 pub fn target_languages() -> Vec<LanguageOption> {
-    vec![
-        LanguageOption {
-            code: "en",
-            name: "English",
-            flag: "🇬🇧",
-        },
-        LanguageOption {
-            code: "fr",
-            name: "French",
-            flag: "🇫🇷",
-        },
-        LanguageOption {
-            code: "de",
-            name: "German",
-            flag: "🇩🇪",
-        },
-        LanguageOption {
-            code: "es",
-            name: "Spanish",
-            flag: "🇪🇸",
-        },
-        LanguageOption {
-            code: "it",
-            name: "Italian",
-            flag: "🇮🇹",
-        },
-        LanguageOption {
-            code: "pt",
-            name: "Portuguese",
-            flag: "🇵🇹",
-        },
-        LanguageOption {
-            code: "el",
-            name: "Greek",
-            flag: "🇬🇷",
-        },
-        LanguageOption {
-            code: "ru",
-            name: "Russian",
-            flag: "🇷🇺",
-        },
-        LanguageOption {
-            code: "uk",
-            name: "Ukrainian",
-            flag: "🇺🇦",
-        },
-        LanguageOption {
-            code: "bg",
-            name: "Bulgarian",
-            flag: "🇧🇬",
-        },
-        LanguageOption {
-            code: "he",
-            name: "Hebrew",
-            flag: "🇮🇱",
-        },
-        LanguageOption {
-            code: "fa",
-            name: "Persian",
-            flag: "🇮🇷",
-        },
-        LanguageOption {
-            code: "ur",
-            name: "Urdu",
-            flag: "🇵🇰",
-        },
-        LanguageOption {
-            code: "ar",
-            name: "Arabic",
-            flag: "🇸🇦",
-        },
-    ]
+    TARGET_LANGUAGE_CODES
+        .iter()
+        .copied()
+        .filter_map(lookup_language)
+        .map(|entry| LanguageOption {
+            code: entry.code,
+            name: entry.name,
+            flag: entry.flag,
+        })
+        .collect()
 }
 
 pub(crate) fn optional_target(code: &str) -> Option<LanguageOption> {
-    match code {
-        "zh-CN" => Some(LanguageOption {
-            code: "zh-CN",
-            name: "Chinese (Simplified, horizontal)",
-            flag: "🇨🇳",
-        }),
-        "hi" => Some(LanguageOption {
-            code: "hi",
-            name: "Hindi",
-            flag: "🇮🇳",
-        }),
-        "th" => Some(LanguageOption {
-            code: "th",
-            name: "Thai",
-            flag: "🇹🇭",
-        }),
-        _ => None,
-    }
+    let entry = lookup_language(code)?;
+    let label = entry.optional_label?;
+    Some(LanguageOption {
+        code: entry.code,
+        name: label,
+        flag: entry.flag,
+    })
 }
 
 /// Default source language code
 pub const DEFAULT_SOURCE_LANG: &str = "fr";
 /// Default target language code
 pub const DEFAULT_TARGET_LANG: &str = "en";
-/// Default text color name
-pub const DEFAULT_TEXT_COLOR: &str = "blue";
-
-/// Get flag emoji for a language code.
-///
-/// Returns a globe emoji for unknown language codes.
-pub fn flag_for_lang(code: &str) -> &'static str {
-    match code {
-        "fr" => "🇫🇷",
-        "en" => "🇬🇧",
-        "de" => "🇩🇪",
-        "es" => "🇪🇸",
-        "it" => "🇮🇹",
-        "pt" => "🇵🇹",
-        "zh-CN" => "🇨🇳",
-        "ja" => "🇯🇵",
-        "ar" => "🇸🇦",
-        "el" => "🇬🇷",
-        "ru" => "🇷🇺",
-        "uk" => "🇺🇦",
-        "bg" => "🇧🇬",
-        "he" => "🇮🇱",
-        "fa" => "🇮🇷",
-        "ur" => "🇵🇰",
-        "hi" => "🇮🇳",
-        "th" => "🇹🇭",
-        "auto" => "🔍",
-        _ => "🌐",
-    }
-}
-
-/// Color options for UI
-pub fn color_options() -> Vec<(&'static str, TextColor)> {
-    vec![
-        ("Dark Red", TextColor::dark_red()),
-        ("Black", TextColor::black()),
-        ("Blue", TextColor::blue()),
-        ("Dark Green", TextColor::dark_green()),
-        ("Purple", TextColor::purple()),
-    ]
-}
 
 #[cfg(test)]
 mod language_tests {
@@ -770,7 +623,8 @@ mod language_tests {
     }
     #[test]
     fn optional_targets_are_not_advertised_without_validated_packs() -> crate::error::Result<()> {
-        let targets = AppConfig::default().available_target_languages()?;
+        let targets =
+            crate::FontRegistry::from_config(&AppConfig::default())?.available_target_languages();
         for optional in ["zh-CN", "hi", "th"] {
             assert!(!targets.iter().any(|language| language.code == optional));
         }
@@ -779,12 +633,7 @@ mod language_tests {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::float_cmp,
-    clippy::float_cmp_const,
-    clippy::unwrap_used,
-    clippy::expect_used
-)]
+#[allow(clippy::expect_used)]
 mod config_tests {
     use std::path::PathBuf;
 
@@ -797,8 +646,6 @@ mod config_tests {
         std::fs::write(
             &path,
             r#"
-render_scale = 42.0
-
 [translator]
 api_base = "http://localhost:11434/v1"
 model = "test"
@@ -813,7 +660,6 @@ memory_max_mb = 99_999_999
         assert_eq!(config.translator.retry_count, 10);
         assert_eq!(config.translator.retry_delay_ms, 60_000);
         assert_eq!(config.cache.memory_max_mb, 65_536);
-        assert_eq!(config.render_scale, 4.0);
         Ok(())
     }
 
@@ -824,14 +670,11 @@ memory_max_mb = 99_999_999
         std::fs::write(
             &path,
             "
-render_scale = 0.05
-
 [cache]
 memory_max_mb = 0
 ",
         )?;
         let config = AppConfig::from_file(&path)?;
-        assert_eq!(config.render_scale, 0.25);
         assert_eq!(config.cache.memory_max_mb, 16);
         Ok(())
     }
@@ -853,25 +696,6 @@ retry_delay_ms = -1
         let config = AppConfig::from_file(&path)?;
         assert_eq!(config.translator.retry_count, 0);
         assert_eq!(config.translator.retry_delay_ms, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn non_finite_render_scale_is_rejected() -> crate::error::Result<()> {
-        for literal in ["nan", "inf", "-inf"] {
-            let directory = tempfile::tempdir().expect("temp directory");
-            let path = directory.path().join("config.toml");
-            std::fs::write(&path, format!("render_scale = {literal}\n"))?;
-            let error =
-                AppConfig::from_file(&path).expect_err("non-finite render_scale must be rejected");
-            assert!(
-                matches!(
-                    &error,
-                    crate::error::Error::ConfigInvalid { field, .. } if field == "render_scale"
-                ),
-                "literal {literal}: unexpected error {error:?}"
-            );
-        }
         Ok(())
     }
 
@@ -911,7 +735,6 @@ retry_delay_ms = -1
             "broken existing config must propagate, got {broken:?}"
         );
         assert_eq!(defaults.source_lang.as_str(), "fr");
-        assert_eq!(defaults.render_scale, 2.0);
         assert_eq!(defaults.translator.retry_count, 3);
         Ok(())
     }

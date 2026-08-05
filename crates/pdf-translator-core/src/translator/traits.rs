@@ -7,10 +7,6 @@ use async_trait::async_trait;
 pub struct TranslatorInfo {
     /// Human-readable name
     pub name: &'static str,
-    /// Whether this translator requires an API key
-    pub requires_api_key: bool,
-    /// Whether this translator supports auto-detection of source language
-    pub supports_auto_detect: bool,
 }
 
 /// Trait for translation backends
@@ -29,9 +25,4 @@ pub trait Translator: Send + Sync {
 
     /// Translate text from source language to target language
     async fn translate(&self, text: &str, source: &Lang, target: &Lang) -> Result<String>;
-
-    /// Check if the translator is available (e.g., API key configured)
-    fn is_available(&self) -> bool {
-        true
-    }
 }

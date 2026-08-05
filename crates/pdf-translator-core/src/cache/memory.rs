@@ -34,10 +34,6 @@ impl MemoryCache {
         self.cache.insert(key, value).await;
     }
 
-    pub async fn remove(&self, key: &str) {
-        self.cache.remove(key).await;
-    }
-
     pub fn clear(&self) {
         self.cache.invalidate_all();
     }

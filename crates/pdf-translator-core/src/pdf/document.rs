@@ -1,8 +1,10 @@
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use lopdf::Document as LoDocument;
 use mupdf::{Document as MuDocument, MetadataName};
+use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 
@@ -12,30 +14,16 @@ use crate::error::{Error, Result};
 pub const MAX_PAGE_COUNT: usize = 2_000;
 
 /// Thread-safe wrapper around a PDF document
+#[derive(Clone)]
 pub struct PdfDocument {
     /// The raw PDF bytes (kept for potential re-processing)
     bytes: Arc<Vec<u8>>,
-    /// Cached metadata
-    metadata: DocumentMetadata,
     /// Number of pages
     page_count: usize,
-    /// Content-based cache ID (MD5 hex), computed once on load
+    /// Content-based cache ID (SHA-256 hex), computed once on load
     cache_id: String,
     /// Lazily parsed low-level document, shared by clones for semantic extraction.
     lopdf: Arc<OnceLock<Option<LoDocument>>>,
-}
-
-/// Document metadata
-#[derive(Debug, Clone, Default)]
-pub struct DocumentMetadata {
-    pub title: Option<String>,
-    pub author: Option<String>,
-    pub subject: Option<String>,
-    pub keywords: Option<String>,
-    pub creator: Option<String>,
-    pub producer: Option<String>,
-    pub creation_date: Option<String>,
-    pub modification_date: Option<String>,
 }
 
 impl PdfDocument {
@@ -43,7 +31,7 @@ impl PdfDocument {
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Self> {
         let bytes = bytes.into();
 
-        // Open document to extract metadata and page count
+        // Open document to validate encryption and read the page count
         let doc = MuDocument::from_bytes(&bytes, "")
             .map_err(|e| Error::PdfOpen(format!("Failed to parse PDF: {e}")))?;
 
@@ -78,26 +66,16 @@ impl PdfDocument {
             )));
         }
 
-        // Extract metadata - mupdf returns empty string if not present
-        let get_meta =
-            |name| -> Option<String> { doc.metadata(name).ok().filter(|s| !s.is_empty()) };
-
-        let metadata = DocumentMetadata {
-            title: get_meta(MetadataName::Title),
-            author: get_meta(MetadataName::Author),
-            subject: get_meta(MetadataName::Subject),
-            keywords: get_meta(MetadataName::Keywords),
-            creator: get_meta(MetadataName::Creator),
-            producer: get_meta(MetadataName::Producer),
-            creation_date: get_meta(MetadataName::CreationDate),
-            modification_date: get_meta(MetadataName::ModDate),
-        };
-
-        let cache_id = format!("{:x}", md5::compute(&bytes));
+        let cache_id =
+            Sha256::digest(&bytes)
+                .iter()
+                .fold(String::with_capacity(64), |mut value, byte| {
+                    let _ = write!(value, "{byte:02x}");
+                    value
+                });
 
         Ok(Self {
             bytes: Arc::new(bytes),
-            metadata,
             page_count,
             cache_id,
             lopdf: Arc::new(OnceLock::new()),
@@ -114,11 +92,6 @@ impl PdfDocument {
             ))
         })?;
         Self::from_bytes(bytes)
-    }
-
-    /// Get document metadata
-    pub const fn metadata(&self) -> &DocumentMetadata {
-        &self.metadata
     }
 
     /// Get number of pages
@@ -160,25 +133,9 @@ impl PdfDocument {
 
     /// Cache key component derived from document content.
     ///
-    /// MD5 hash of the PDF bytes, computed once on load.
+    /// SHA-256 hash of the PDF bytes, computed once on load.
     pub fn cache_id(&self) -> &str {
         &self.cache_id
-    }
-}
-
-impl Clone for PdfDocument {
-    /// Clone the document efficiently.
-    ///
-    /// This is O(1) - it only clones the `Arc` pointer to the underlying bytes,
-    /// not the bytes themselves. The metadata is also cloned (small struct).
-    fn clone(&self) -> Self {
-        Self {
-            bytes: Arc::clone(&self.bytes),
-            metadata: self.metadata.clone(),
-            page_count: self.page_count,
-            cache_id: self.cache_id.clone(),
-            lopdf: Arc::clone(&self.lopdf),
-        }
     }
 }
 
@@ -186,7 +143,6 @@ impl std::fmt::Debug for PdfDocument {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PdfDocument")
             .field("page_count", &self.page_count)
-            .field("metadata", &self.metadata)
             .field("bytes_len", &self.bytes.len())
             .field("cache_id", &self.cache_id)
             .field("lopdf_initialized", &self.lopdf.get().is_some())

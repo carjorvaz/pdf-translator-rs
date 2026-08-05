@@ -184,7 +184,6 @@ fn translation_overlay_visual_regression() {
             .iter()
             .map(|region| TranslationOverlay {
                 bbox: bbox(region.bbox),
-                original: format!("source {}", region.name),
                 translated: region.text.to_string(),
                 font_size: 12.0,
                 alignment: region.alignment,
@@ -196,7 +195,7 @@ fn translation_overlay_visual_regression() {
             text_color: TextColor::blue(),
             ..OverlayOptions::default()
         })
-        .create_translated_page(&fixture, page_num, &overlays)
+        .apply_overlays(&fixture, page_num, &overlays)
         .expect("synthetic overlay should render");
         let output = PdfDocument::from_bytes(output).expect("overlay PDF should reopen");
         let image = PageRenderer::with_scale(&output, SCALE)

@@ -22,9 +22,6 @@ tokio = { workspace = true }
 # CLI
 clap = { workspace = true }
 
-# Config
-config = { workspace = true }
-
 # Environment
 dotenvy = { workspace = true }
 

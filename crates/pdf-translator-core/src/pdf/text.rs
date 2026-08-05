@@ -84,6 +84,10 @@ const MAX_ACTUAL_TEXT_SPANS: usize = 10_000;
 const MAX_ACTUAL_TEXT_STRING_BYTES: usize = 1024 * 1024;
 const MAX_GRAPHICS_STATE_DEPTH: usize = 64;
 
+/// Minimum ratio of the smaller box's area that two boxes must share for the
+/// larger to be treated as a duplicate during extraction dedup.
+const SIGNIFICANT_OVERLAP_RATIO: f32 = 0.5;
+
 /// Bounding box in PDF coordinates
 #[derive(Debug, Clone, Copy)]
 pub struct BoundingBox {
@@ -132,14 +136,149 @@ impl BoundingBox {
     }
 }
 
+/// Geometry of a candidate for semantic verse/list grouping.
+pub(super) struct SemanticGroupCandidate {
+    /// Caller-specific id (block or overlay index) echoed into group members.
+    pub(super) id: usize,
+    /// Horizontal alignment shared by all group members.
+    pub(super) alignment: TextAlignment,
+    pub(super) left: f32,
+    pub(super) right: f32,
+    pub(super) top: f32,
+    pub(super) bottom: f32,
+    pub(super) max_line_height: f32,
+}
+
+impl SemanticGroupCandidate {
+    const fn center(&self) -> f32 {
+        f32::midpoint(self.left, self.right)
+    }
+
+    const fn width(&self) -> f32 {
+        self.right - self.left
+    }
+}
+
+/// An adjacent-block cluster of semantic line regions.
+///
+/// Members share an alignment, sit vertically close with horizontally
+/// overlapping extents, and keep their centers within a quarter of the
+/// widest member — the signature of deliberate verse/list layout rather
+/// than prose wrapping.
+pub(super) struct SemanticGroup {
+    /// Member ids in the order they joined the group.
+    pub(super) members: Vec<usize>,
+    /// Leftmost extent across members.
+    pub(super) left: f32,
+    /// Rightmost extent across members.
+    pub(super) right: f32,
+    /// Widest member width.
+    pub(super) max_width: f32,
+    /// Narrowest member width.
+    pub(super) min_width: f32,
+}
+
+/// Cluster candidates into semantic groups.
+///
+/// Candidates are processed top to bottom; each joins the compatible group
+/// with the smallest vertical gap above it, or starts a new group. Callers
+/// apply their own membership-count and width-variance gates to the returned
+/// groups.
+pub(super) fn group_semantic_geometries(
+    mut candidates: Vec<SemanticGroupCandidate>,
+) -> Vec<SemanticGroup> {
+    struct Group {
+        members: Vec<usize>,
+        alignment: TextAlignment,
+        left: f32,
+        right: f32,
+        last_bottom: f32,
+        center_min: f32,
+        center_max: f32,
+        max_width: f32,
+        min_width: f32,
+        max_line_height: f32,
+    }
+
+    candidates.sort_by(|left, right| {
+        left.top
+            .partial_cmp(&right.top)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut groups: Vec<Group> = Vec::new();
+    for candidate in candidates {
+        let matching_group = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(index, group)| {
+                let vertical_gap = candidate.top - group.last_bottom;
+                let max_gap = candidate.max_line_height.max(group.max_line_height) * 1.5;
+                let max_width = candidate.width().max(group.max_width);
+                let center_min = group.center_min.min(candidate.center());
+                let center_max = group.center_max.max(candidate.center());
+                (candidate.alignment == group.alignment
+                    && vertical_gap >= -0.001
+                    && vertical_gap <= max_gap
+                    && candidate.left < group.right
+                    && group.left < candidate.right
+                    && center_max - center_min <= max_width * 0.25)
+                    .then_some((index, vertical_gap))
+            })
+            .min_by(|(_, left_gap), (_, right_gap)| {
+                left_gap
+                    .partial_cmp(right_gap)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(index, _)| index);
+
+        if let Some(index) = matching_group {
+            let group = &mut groups[index];
+            group.left = group.left.min(candidate.left);
+            group.right = group.right.max(candidate.right);
+            group.last_bottom = candidate.bottom;
+            group.center_min = group.center_min.min(candidate.center());
+            group.center_max = group.center_max.max(candidate.center());
+            group.max_width = group.max_width.max(candidate.width());
+            group.min_width = group.min_width.min(candidate.width());
+            group.max_line_height = group.max_line_height.max(candidate.max_line_height);
+            group.members.push(candidate.id);
+        } else {
+            groups.push(Group {
+                members: vec![candidate.id],
+                alignment: candidate.alignment,
+                left: candidate.left,
+                right: candidate.right,
+                last_bottom: candidate.bottom,
+                center_min: candidate.center(),
+                center_max: candidate.center(),
+                max_width: candidate.width(),
+                min_width: candidate.width(),
+                max_line_height: candidate.max_line_height,
+            });
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|group| SemanticGroup {
+            members: group.members,
+            left: group.left,
+            right: group.right,
+            max_width: group.max_width,
+            min_width: group.min_width,
+        })
+        .collect()
+}
+
 /// Text extraction from PDF pages
 pub struct TextExtractor<'a> {
     /// The PDF document to extract text from
     pub doc: &'a PdfDocument,
     /// Dehyphenate text (join hyphenated words across lines)
-    pub dehyphenate: bool,
+    dehyphenate: bool,
     /// Minimum text length to include
-    pub min_length: usize,
+    min_length: usize,
 }
 
 impl<'a> TextExtractor<'a> {
@@ -325,9 +464,13 @@ impl<'a> TextExtractor<'a> {
         };
         if !semantic.is_empty() {
             blocks.retain(|block| {
-                !semantic
-                    .iter()
-                    .any(|replacement| Self::substantially_overlaps(block.bbox, replacement.bbox))
+                !semantic.iter().any(|replacement| {
+                    Self::overlaps_significantly(
+                        block.bbox,
+                        replacement.bbox,
+                        SIGNIFICANT_OVERLAP_RATIO,
+                    )
+                })
             });
             blocks.extend(semantic);
             blocks.sort_by(|left, right| {
@@ -772,14 +915,16 @@ impl<'a> TextExtractor<'a> {
             .collect::<std::result::Result<String, _>>()
             .ok()
     }
-    fn substantially_overlaps(left: BoundingBox, right: BoundingBox) -> bool {
+    /// Whether `left` and `right` share at least `min_ratio` of the smaller
+    /// box's area.
+    fn overlaps_significantly(left: BoundingBox, right: BoundingBox, min_ratio: f32) -> bool {
         let width = (left.x1.min(right.x1) - left.x0.max(right.x0)).max(0.0);
         let height = (left.y1.min(right.y1) - left.y0.max(right.y0)).max(0.0);
         let intersection = width * height;
         let smaller = (left.width() * left.height())
             .abs()
             .min((right.width() * right.height()).abs());
-        smaller > 0.0 && intersection / smaller >= 0.5
+        smaller > 0.0 && intersection / smaller >= min_ratio
     }
 
     fn join_extracted_lines(lines: &[String], preserve_breaks: bool, dehyphenate: bool) -> String {
@@ -940,21 +1085,7 @@ impl<'a> TextExtractor<'a> {
     /// stanza PDFs commonly split a verse across many one- and two-line
     /// MuPDF blocks.
     fn classify_semantic_block_groups(blocks: &mut [TextBlock]) {
-        #[derive(Debug)]
-        struct Group {
-            members: Vec<usize>,
-            alignment: TextAlignment,
-            left: f32,
-            right: f32,
-            last_bottom: f32,
-            center_min: f32,
-            center_max: f32,
-            max_width: f32,
-            min_width: f32,
-            max_line_height: f32,
-        }
-
-        let mut candidates = blocks
+        let candidates = blocks
             .iter()
             .enumerate()
             .filter_map(|(index, block)| {
@@ -985,71 +1116,19 @@ impl<'a> TextExtractor<'a> {
                     bottom = bottom.max(line.y1);
                     max_line_height = max_line_height.max(line.height());
                 }
-                Some((
-                    index,
-                    block.alignment,
+                Some(SemanticGroupCandidate {
+                    id: index,
+                    alignment: block.alignment,
                     left,
                     right,
                     top,
                     bottom,
                     max_line_height,
-                ))
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by(|left, right| left.4.total_cmp(&right.4));
-
-        let mut groups: Vec<Group> = Vec::new();
-        for (index, alignment, left, right, top, bottom, max_line_height) in candidates {
-            let center = f32::midpoint(left, right);
-            let width = right - left;
-            let matching_group = groups
-                .iter()
-                .enumerate()
-                .filter_map(|(group_index, group)| {
-                    let vertical_gap = top - group.last_bottom;
-                    let max_gap = max_line_height.max(group.max_line_height) * 1.5;
-                    let combined_max_width = width.max(group.max_width);
-                    let center_min = group.center_min.min(center);
-                    let center_max = group.center_max.max(center);
-                    (alignment == group.alignment
-                        && vertical_gap >= -0.001
-                        && vertical_gap <= max_gap
-                        && left < group.right
-                        && group.left < right
-                        && center_max - center_min <= combined_max_width * 0.25)
-                        .then_some((group_index, vertical_gap))
                 })
-                .min_by(|(_, left_gap), (_, right_gap)| left_gap.total_cmp(right_gap))
-                .map(|(group_index, _)| group_index);
+            })
+            .collect();
 
-            if let Some(group_index) = matching_group {
-                let group = &mut groups[group_index];
-                group.members.push(index);
-                group.left = group.left.min(left);
-                group.right = group.right.max(right);
-                group.last_bottom = bottom;
-                group.center_min = group.center_min.min(center);
-                group.center_max = group.center_max.max(center);
-                group.max_width = group.max_width.max(width);
-                group.min_width = group.min_width.min(width);
-                group.max_line_height = group.max_line_height.max(max_line_height);
-            } else {
-                groups.push(Group {
-                    members: vec![index],
-                    alignment,
-                    left,
-                    right,
-                    last_bottom: bottom,
-                    center_min: center,
-                    center_max: center,
-                    max_width: width,
-                    min_width: width,
-                    max_line_height,
-                });
-            }
-        }
-
-        for group in groups {
+        for group in group_semantic_geometries(candidates) {
             if group.members.len() >= 4 && group.min_width <= group.max_width * 0.8 {
                 for index in group.members {
                     blocks[index].line_structure = SourceLineStructure::Semantic;
@@ -1140,9 +1219,9 @@ impl<'a> TextExtractor<'a> {
 
         for block in blocks {
             // Check if this block overlaps significantly with any already-kept block
-            let dominated = result
-                .iter()
-                .any(|kept| Self::bboxes_overlap_significantly(&block.bbox, &kept.bbox));
+            let dominated = result.iter().any(|kept| {
+                Self::overlaps_significantly(block.bbox, kept.bbox, SIGNIFICANT_OVERLAP_RATIO)
+            });
 
             if !dominated {
                 result.push(block);
@@ -1150,30 +1229,6 @@ impl<'a> TextExtractor<'a> {
         }
 
         result
-    }
-
-    /// Check if two bounding boxes overlap significantly (>50% of smaller area).
-    fn bboxes_overlap_significantly(a: &BoundingBox, b: &BoundingBox) -> bool {
-        // Calculate intersection
-        let x_overlap = (a.x1.min(b.x1) - a.x0.max(b.x0)).max(0.0);
-        let y_overlap = (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0.0);
-        let intersection = x_overlap * y_overlap;
-
-        if intersection <= 0.0 {
-            return false;
-        }
-
-        // Calculate areas
-        let area_a = a.width() * a.height();
-        let area_b = b.width() * b.height();
-        let smaller_area = area_a.min(area_b);
-
-        if smaller_area <= 0.0 {
-            return false;
-        }
-
-        // Significant overlap if intersection covers >50% of smaller block
-        intersection / smaller_area > 0.5
     }
 
     /// Merge adjacent blocks where one ends with a hyphen and the next continues the word.
@@ -1255,43 +1310,6 @@ impl<'a> TextExtractor<'a> {
         }
 
         merged
-    }
-
-    /// Get plain text from a page (for cache key generation)
-    pub fn get_page_text(&self, page_num: usize) -> Result<String> {
-        let page_index = PageIndex::try_from_page_num(page_num, self.doc.page_count())?;
-
-        let doc = self.doc.open_document()?;
-        let page = doc
-            .load_page(page_index.into())
-            .map_err(|e| Error::PdfTextExtraction {
-                page: page_num,
-                reason: format!("Failed to load page: {e}"),
-            })?;
-
-        let flags = TextPageOptions::empty();
-
-        let text_page = page
-            .to_text_page(flags)
-            .map_err(|e| Error::PdfTextExtraction {
-                page: page_num,
-                reason: format!("Failed to get text page: {e}"),
-            })?;
-
-        // Collect all text
-        let mut all_text = String::new();
-        for block in text_page.blocks() {
-            for line in block.lines() {
-                for text_char in line.chars() {
-                    if let Some(c) = text_char.char() {
-                        all_text.push(c);
-                    }
-                }
-                all_text.push('\n');
-            }
-        }
-
-        Ok(all_text)
     }
 }
 

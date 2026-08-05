@@ -1,4 +1,6 @@
 use crate::config::{Lang, TextColor, TranslatorCacheIdentity};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 
 const _: () = assert!(usize::BITS <= u64::BITS);
 
@@ -18,12 +20,29 @@ const fn usize_as_u64(value: usize) -> u64 {
 /// served from the disk cache after a rebuild.
 pub const RENDER_CACHE_VERSION: &str = "v1";
 
+/// Format a SHA-256 digest as lowercase hex.
+///
+/// Mirrors the byte-wise `write!` loop used in font.rs: a
+/// `GenericArray<u8, U32>` implements neither `LowerHex` nor `UpperHex`,
+/// so the digest bytes are folded into a string one `{:02x}` at a time.
+/// Lowercase keeps keys stable for case-sensitive cache stores; the full
+/// 32-byte digest always yields 64 hex chars.
+fn digest_to_hex(digest: &[u8]) -> String {
+    digest.iter().fold(
+        String::with_capacity(digest.len() * 2),
+        |mut value, byte| {
+            let _ = write!(value, "{byte:02x}");
+            value
+        },
+    )
+}
+
 /// Cache key for translated PDF pages.
 ///
-/// Keys are opaque MD5 hashes of all relevant inputs, ensuring:
+/// Keys are opaque SHA-256 hashes of all relevant inputs, ensuring:
 /// - Same document + page + content + settings = same key
 /// - Any change to inputs produces a different key
-/// - Keys are fixed-length (32 hex chars) for consistent storage
+/// - Keys are fixed-length (64 hex chars) for consistent storage
 ///
 /// `CacheKey::new` captures the translation content identity (document, page,
 /// text, translator, languages, color). The rendered-page builders
@@ -45,27 +64,27 @@ impl CacheKey {
         target_lang: &Lang,
         text_color: TextColor,
     ) -> Self {
-        fn consume_field(context: &mut md5::Context, value: &[u8]) {
-            context.consume(usize_as_u64(value.len()).to_be_bytes());
-            context.consume(value);
+        fn consume_field(context: &mut Sha256, value: &[u8]) {
+            context.update(usize_as_u64(value.len()).to_be_bytes());
+            context.update(value);
         }
 
-        let mut context = md5::Context::new();
-        consume_field(&mut context, b"pdf-translator-cache-key-v4");
+        let mut context = Sha256::new();
+        consume_field(&mut context, b"pdf-translator-cache-key-v5");
         consume_field(&mut context, doc_id.as_ref().as_bytes());
-        context.consume(usize_as_u64(page_num).to_be_bytes());
+        context.update(usize_as_u64(page_num).to_be_bytes());
         consume_field(&mut context, text_content.as_bytes());
         consume_field(&mut context, translator.backend().as_bytes());
         consume_field(&mut context, translator.endpoint().as_bytes());
         consume_field(&mut context, translator.model().as_bytes());
         consume_field(&mut context, source_lang.as_str().as_bytes());
         consume_field(&mut context, target_lang.as_str().as_bytes());
-        context.consume(text_color.r.to_bits().to_be_bytes());
-        context.consume(text_color.g.to_bits().to_be_bytes());
-        context.consume(text_color.b.to_bits().to_be_bytes());
+        context.update(text_color.r.to_bits().to_be_bytes());
+        context.update(text_color.g.to_bits().to_be_bytes());
+        context.update(text_color.b.to_bits().to_be_bytes());
 
         Self {
-            hash: format!("{:x}", context.compute()),
+            hash: digest_to_hex(&context.finalize()),
         }
     }
 
@@ -139,16 +158,16 @@ impl CacheKey {
     /// (layout, fonts, overlay generation), which only the version salt
     /// captures.
     fn with_render_version(base: &Self, render_identity: &[u8]) -> Self {
-        let mut context = md5::Context::new();
-        context.consume(b"pdf-translator-render-cache-key");
-        context.consume(usize_as_u64(RENDER_CACHE_VERSION.len()).to_be_bytes());
-        context.consume(RENDER_CACHE_VERSION.as_bytes());
-        context.consume(usize_as_u64(base.hash.len()).to_be_bytes());
-        context.consume(base.hash.as_bytes());
-        context.consume(usize_as_u64(render_identity.len()).to_be_bytes());
-        context.consume(render_identity);
+        let mut context = Sha256::new();
+        context.update(b"pdf-translator-render-cache-key");
+        context.update(usize_as_u64(RENDER_CACHE_VERSION.len()).to_be_bytes());
+        context.update(RENDER_CACHE_VERSION.as_bytes());
+        context.update(usize_as_u64(base.hash.len()).to_be_bytes());
+        context.update(base.hash.as_bytes());
+        context.update(usize_as_u64(render_identity.len()).to_be_bytes());
+        context.update(render_identity);
         Self {
-            hash: format!("{:x}", context.compute()),
+            hash: digest_to_hex(&context.finalize()),
         }
     }
 
@@ -187,7 +206,7 @@ mod tests {
     #[test]
     fn test_cache_key_is_fixed_length_hash() {
         let k = key("doc123", 5, "Hello world", "Google", "fr", "zh-CN");
-        assert_eq!(k.to_string().len(), 32);
+        assert_eq!(k.to_string().len(), 64);
         assert!(k.to_string().chars().all(|c| c.is_ascii_hexdigit()));
     }
 

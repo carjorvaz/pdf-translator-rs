@@ -57,21 +57,11 @@ fn resolve_static_dir(explicit_path: Option<&str>) -> PathBuf {
 
 /// Reject cross-site state-changing requests (CSRF defense).
 ///
-/// Browsers attach an `Origin` header to state-changing requests (form posts,
-/// fetch, XHR) but not to same-origin navigations, and cross-site HTML forms
-/// can POST here without any CORS preflight - so CORS alone is no defense.
-/// This middleware verifies the request's origin instead:
-///
-/// * If an `Origin` header is present, its host:port must match the request's
-///   `Host` header (case-insensitive). Requests without an `Origin` header
-///   (curl, scripts, same-origin navigations) pass through.
-/// * Defense in depth: `Sec-Fetch-Site: cross-site` is rejected whenever
-///   present (browsers send it on every fetch/XHR/navigation request).
-///
-/// Tradeoff: behind a reverse proxy that rewrites `Host` to an internal
-/// hostname, the browser's `Origin` (public host) will not match and
-/// legitimate requests would be rejected. Proxies must preserve the original
-/// `Host` header (e.g. nginx `proxy_set_header Host $host`).
+/// Verifies that a present `Origin` host:port matches the `Host` header
+/// (case-insensitive) and rejects `Sec-Fetch-Site: cross-site` whenever
+/// present; requests without an `Origin` header pass through. Behind a
+/// reverse proxy, the proxy must preserve the original `Host` header or
+/// legitimate requests will be rejected.
 async fn origin_guard(request: Request<Body>, next: Next) -> Response {
     let headers = request.headers();
 

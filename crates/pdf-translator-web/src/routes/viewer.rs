@@ -27,13 +27,69 @@ const IMAGE_VARY: &str = "Accept, DPR, Sec-CH-DPR";
 /// flips snappy for a personal tool.
 static RENDER_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
 
-fn requested_view_mode(mode: Option<&str>, default: ViewMode) -> RouteResult<ViewMode> {
-    match mode {
-        Some("both") => Ok(ViewMode::Both),
-        Some("translated") => Ok(ViewMode::TranslatedOnly),
-        Some(_) => Err((StatusCode::BAD_REQUEST, "Invalid view mode".to_string())),
-        None => Ok(default),
+/// Render the viewer fragment shared by the path- and query-based page view
+/// routes. `push_url_page` is the 1-based page to advertise via
+/// `HX-Push-Url` (query-based navigation), or `None` to omit that header.
+async fn render_viewer_fragment(
+    state: &Arc<AppState>,
+    session_id: String,
+    page: usize,
+    mode: Option<&str>,
+    push_url_page: Option<usize>,
+) -> RouteResult<Response> {
+    let session = state
+        .get_session(&session_id)
+        .await
+        .or_not_found("Session not found")?;
+
+    let (is_translated, has_any_translations, page_count, default_view_mode, auto_translate) =
+        session
+            .with_session(|s| {
+                (
+                    s.page_store.has_page(page),
+                    !s.page_store.is_empty(),
+                    s.document.page_count(),
+                    s.settings.view_mode,
+                    s.settings.auto_translate,
+                )
+            })
+            .await
+            .or_not_found("Session not found")?;
+
+    validate_page(page, page_count)?;
+    let view_mode = ViewMode::from_query(mode, default_view_mode)?;
+
+    let template = ViewerFragmentTemplate::new(
+        session_id.clone(),
+        page,
+        page_count,
+        is_translated,
+        has_any_translations,
+        view_mode,
+        auto_translate,
+    );
+
+    let html = template.render().or_internal_error()?;
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8");
+
+    if let Some(url_page) = push_url_page {
+        builder = builder.header(
+            "hx-push-url",
+            format!(
+                "/view/{session_id}/{url_page}?mode={}",
+                view_mode.query_value()
+            ),
+        );
     }
+
+    // Only include Link header if there are pages to prefetch
+    if let Some(links) = prefetch_links(&session_id, page, page_count) {
+        builder = builder.header(header::LINK, links);
+    }
+
+    builder.body(Body::from(html)).or_internal_error()
 }
 
 fn accepts_webp(headers: &HeaderMap) -> bool {
@@ -281,50 +337,7 @@ pub async fn get_page_view(
     Query(query): Query<PageViewQuery>,
 ) -> RouteResult<Response> {
     let page = page_index(url_page)?;
-
-    let session = state
-        .get_session(&session_id)
-        .await
-        .or_not_found("Session not found")?;
-
-    let (is_translated, has_any_translations, page_count, default_view_mode, auto_translate) =
-        session
-            .with_session(|s| {
-                (
-                    s.page_store.has_page(page),
-                    !s.page_store.is_empty(),
-                    s.document.page_count(),
-                    s.settings.view_mode,
-                    s.settings.auto_translate,
-                )
-            })
-            .await
-            .or_not_found("Session not found")?;
-
-    validate_page(page, page_count)?;
-    let view_mode = requested_view_mode(query.mode.as_deref(), default_view_mode)?;
-
-    let template = ViewerFragmentTemplate::new(
-        session_id.clone(),
-        page,
-        page_count,
-        is_translated,
-        has_any_translations,
-        view_mode,
-        auto_translate,
-    );
-
-    let html = template.render().or_internal_error()?;
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8");
-
-    // Only include Link header if there are pages to prefetch
-    if let Some(links) = prefetch_links(&session_id, page, page_count) {
-        builder = builder.header(header::LINK, links);
-    }
-
-    builder.body(Body::from(html)).or_internal_error()
+    render_viewer_fragment(&state, session_id, page, query.mode.as_deref(), None).await
 }
 
 /// Get page view via query parameter - for HTMX page input.
@@ -339,60 +352,14 @@ pub async fn get_page_view_query(
 ) -> RouteResult<Response> {
     let url_page = query.page.unwrap_or(1);
     let page = page_index(url_page)?;
-
-    let session = state
-        .get_session(&session_id)
-        .await
-        .or_not_found("Session not found")?;
-
-    let (is_translated, has_any_translations, page_count, default_view_mode, auto_translate) =
-        session
-            .with_session(|s| {
-                (
-                    s.page_store.has_page(page),
-                    !s.page_store.is_empty(),
-                    s.document.page_count(),
-                    s.settings.view_mode,
-                    s.settings.auto_translate,
-                )
-            })
-            .await
-            .or_not_found("Session not found")?;
-
-    validate_page(page, page_count)?;
-    let view_mode = requested_view_mode(query.mode.as_deref(), default_view_mode)?;
-
-    let template = ViewerFragmentTemplate::new(
-        session_id.clone(),
+    render_viewer_fragment(
+        &state,
+        session_id,
         page,
-        page_count,
-        is_translated,
-        has_any_translations,
-        view_mode,
-        auto_translate,
-    );
-
-    let html = template.render().or_internal_error()?;
-    let push_url = format!(
-        "/view/{session_id}/{url_page}?mode={}",
-        if view_mode.is_translated_only() {
-            "translated"
-        } else {
-            "both"
-        }
-    );
-
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header("hx-push-url", push_url);
-
-    // Only include Link header if there are pages to prefetch
-    if let Some(links) = prefetch_links(&session_id, page, page_count) {
-        builder = builder.header(header::LINK, links);
-    }
-
-    builder.body(Body::from(html)).or_internal_error()
+        query.mode.as_deref(),
+        Some(url_page),
+    )
+    .await
 }
 
 /// Toggle view mode (Both or Translated Only) - returns viewer with new state.
@@ -448,19 +415,19 @@ mod tests {
     #[test]
     fn view_mode_query_is_strict_and_preserves_default() {
         assert_eq!(
-            requested_view_mode(None, ViewMode::TranslatedOnly).unwrap(),
+            ViewMode::from_query(None, ViewMode::TranslatedOnly).unwrap(),
             ViewMode::TranslatedOnly
         );
         assert_eq!(
-            requested_view_mode(Some("both"), ViewMode::TranslatedOnly).unwrap(),
+            ViewMode::from_query(Some("both"), ViewMode::TranslatedOnly).unwrap(),
             ViewMode::Both
         );
         assert_eq!(
-            requested_view_mode(Some("translated"), ViewMode::Both).unwrap(),
+            ViewMode::from_query(Some("translated"), ViewMode::Both).unwrap(),
             ViewMode::TranslatedOnly
         );
         assert_eq!(
-            requested_view_mode(Some("Translated"), ViewMode::Both)
+            ViewMode::from_query(Some("Translated"), ViewMode::Both)
                 .unwrap_err()
                 .0,
             StatusCode::BAD_REQUEST

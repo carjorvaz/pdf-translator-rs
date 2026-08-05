@@ -173,7 +173,6 @@ fn main() {
             .join("\n");
         test_overlays.push(TranslationOverlay {
             bbox: block.bbox,
-            original: block.text.clone(),
             translated,
             font_size: block.font_size,
             alignment: block.alignment,

@@ -62,6 +62,3 @@ disk_enabled = true
 # Disk cache directory (default: ~/.cache/pdf-translator)
 # disk_path = "/path/to/cache"
 
-# PDF rendering scale factor (default: 2.0 for high DPI)
-render_scale = 2.0
-

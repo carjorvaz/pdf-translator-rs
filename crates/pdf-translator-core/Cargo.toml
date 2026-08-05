@@ -33,7 +33,6 @@ reqwest = { workspace = true }
 moka = { workspace = true }
 
 # Config
-config = { workspace = true }
 toml = { workspace = true }
 
 # Async utilities
@@ -43,9 +42,7 @@ async-trait = { workspace = true }
 tracing = { workspace = true }
 
 # Misc
-md5 = { workspace = true }
 sha2 = { workspace = true }
-bytes = { workspace = true }
 
 # Font handling
 skrifa = { workspace = true }

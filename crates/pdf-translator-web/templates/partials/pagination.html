@@ -3,11 +3,11 @@
 {# Prev/next use replace-url to avoid bloating history; input uses push-url for deliberate jumps #}
 <div id="pagination"{% if is_oob %} hx-swap-oob="true"{% endif %} class="pagination" role="navigation" aria-label="Page navigation">
     <button type="button" id="previous-page-btn" class="btn btn-secondary"
-            hx-get="/api/page-view/{{ session_id }}/{{ self.prev_page() + 1 }}?mode={{ view_mode }}"
+            hx-get="/api/page-view/{{ session_id }}/{{ self.nav.prev_page() + 1 }}?mode={{ view_mode }}"
             hx-target="#viewer"
             hx-swap="outerHTML"
             hx-sync="#app:replace"
-            hx-replace-url="/view/{{ session_id }}/{{ self.prev_page() + 1 }}?mode={{ view_mode }}"
+            hx-replace-url="/view/{{ session_id }}/{{ self.nav.prev_page() + 1 }}?mode={{ view_mode }}"
             aria-label="Previous page"
             {% if page == 0 %}disabled aria-disabled="true"{% endif %}>←</button>
     <input type="number" id="page-input" name="page" class="page-input"
@@ -25,11 +25,11 @@
            hx-vals='{"mode":"{{ view_mode }}"}'>
     <span>/ {{ page_count }}</span>
     <button type="button" id="next-page-btn" class="btn btn-secondary"
-            hx-get="/api/page-view/{{ session_id }}/{{ self.next_page() + 1 }}?mode={{ view_mode }}"
+            hx-get="/api/page-view/{{ session_id }}/{{ self.nav.next_page() + 1 }}?mode={{ view_mode }}"
             hx-target="#viewer"
             hx-swap="outerHTML"
             hx-sync="#app:replace"
-            hx-replace-url="/view/{{ session_id }}/{{ self.next_page() + 1 }}?mode={{ view_mode }}"
+            hx-replace-url="/view/{{ session_id }}/{{ self.nav.next_page() + 1 }}?mode={{ view_mode }}"
             aria-label="Next page"
             {% if page >= page_count - 1 %}disabled aria-disabled="true"{% endif %}>→</button>
 </div>

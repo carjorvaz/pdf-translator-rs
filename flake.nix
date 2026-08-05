@@ -26,11 +26,14 @@
             inherit system overlays;
           };
 
-          rustToolchain = pkgs.rust-bin.stable.latest.default.override {
+          # Editor components (rust-src, rust-analyzer) belong to the dev
+          # shell only; builds and CI checks use the lean toolchain.
+          buildToolchain = pkgs.rust-bin.stable.latest.default;
+          rustToolchain = buildToolchain.override {
             extensions = [ "rust-src" "rust-analyzer" ];
           };
 
-          craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
+          craneLib = (crane.mkLib pkgs).overrideToolchain buildToolchain;
 
           # Common arguments for crane builds
           commonArgs = {

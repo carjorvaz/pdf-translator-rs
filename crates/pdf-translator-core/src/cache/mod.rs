@@ -103,10 +103,6 @@ impl TranslationCache {
         }
     }
 
-    pub async fn contains(&self, key: &CacheKey) -> bool {
-        self.get(key).await.is_some()
-    }
-
     pub fn clear(&self) {
         if let Some(memory) = &self.inner.memory {
             memory.clear();

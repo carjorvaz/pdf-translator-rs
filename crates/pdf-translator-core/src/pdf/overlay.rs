@@ -36,7 +36,10 @@ use super::font::{FontCollection, FontEncoding, FontId};
 use super::layout::layout_text;
 use super::layout::{PositionedLine, layout_text_with_fonts};
 use super::page_index::PageIndex;
-use super::text::{BoundingBox, SourceLineStructure, TextAlignment};
+use super::text::{
+    BoundingBox, SemanticGroupCandidate, SourceLineStructure, TextAlignment,
+    group_semantic_geometries,
+};
 use crate::FontRegistry;
 use crate::config::{AppConfig, TextColor};
 use crate::error::{Error, Result};
@@ -72,8 +75,6 @@ pub struct OverlayOptions {
 pub struct TranslationOverlay {
     /// Bounding box where to place the text (in MuPDF coordinates).
     pub bbox: BoundingBox,
-    /// Original text (kept for debugging/logging purposes)
-    pub original: String,
     /// Translated text to render
     pub translated: String,
     /// Font size in points (estimated from original text metrics)
@@ -146,7 +147,13 @@ struct RenderBlock {
     line_xs: Vec<f32>,
 }
 
-type AnchoredLayout = (Vec<PositionedLine>, Vec<f32>, Vec<f32>);
+/// A source-anchored layout: placed lines plus their per-line X and baseline
+/// Y positions.
+struct AnchoredLayout {
+    lines: Vec<PositionedLine>,
+    line_xs: Vec<f32>,
+    line_ys: Vec<f32>,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct SourceExpansion {
@@ -154,26 +161,6 @@ struct SourceExpansion {
     right: f32,
     max_width: f32,
     group: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct StructuredSourceGeometry {
-    overlay_index: usize,
-    left: f32,
-    right: f32,
-    top: f32,
-    bottom: f32,
-    max_line_height: f32,
-}
-
-impl StructuredSourceGeometry {
-    const fn center(self) -> f32 {
-        f32::midpoint(self.left, self.right)
-    }
-
-    fn width(self) -> f32 {
-        self.right - self.left
-    }
 }
 
 fn translated_line_count(translated: &str) -> usize {
@@ -184,21 +171,7 @@ fn translated_line_count(translated: &str) -> usize {
 }
 
 fn source_expansions(overlays: &[TranslationOverlay]) -> Vec<Option<SourceExpansion>> {
-    #[derive(Debug)]
-    struct Group {
-        members: Vec<StructuredSourceGeometry>,
-        alignment: TextAlignment,
-        left: f32,
-        right: f32,
-        last_bottom: f32,
-        center_min: f32,
-        center_max: f32,
-        max_width: f32,
-        min_width: f32,
-        max_line_height: f32,
-    }
-
-    let mut candidates = overlays
+    let candidates = overlays
         .iter()
         .enumerate()
         .filter_map(|(overlay_index, overlay)| {
@@ -230,80 +203,23 @@ fn source_expansions(overlays: &[TranslationOverlay]) -> Vec<Option<SourceExpans
                 bottom = bottom.max(source.y1);
                 max_line_height = max_line_height.max(source.height());
             }
-            Some((
-                StructuredSourceGeometry {
-                    overlay_index,
-                    left,
-                    right,
-                    top,
-                    bottom,
-                    max_line_height,
-                },
-                overlay.alignment,
-            ))
+            Some(SemanticGroupCandidate {
+                id: overlay_index,
+                alignment: overlay.alignment,
+                left,
+                right,
+                top,
+                bottom,
+                max_line_height,
+            })
         })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|(left, _), (right, _)| {
-        left.top
-            .partial_cmp(&right.top)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut groups: Vec<Group> = Vec::new();
-    for (candidate, alignment) in candidates {
-        let matching_group = groups
-            .iter()
-            .enumerate()
-            .filter_map(|(index, group)| {
-                let vertical_gap = candidate.top - group.last_bottom;
-                let max_gap = candidate.max_line_height.max(group.max_line_height) * 1.5;
-                let max_width = candidate.width().max(group.max_width);
-                let center_min = group.center_min.min(candidate.center());
-                let center_max = group.center_max.max(candidate.center());
-                (alignment == group.alignment
-                    && vertical_gap >= -0.001
-                    && vertical_gap <= max_gap
-                    && candidate.left < group.right
-                    && group.left < candidate.right
-                    && center_max - center_min <= max_width * 0.25)
-                    .then_some((index, vertical_gap))
-            })
-            .min_by(|(_, left_gap), (_, right_gap)| {
-                left_gap
-                    .partial_cmp(right_gap)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(index, _)| index);
-
-        if let Some(index) = matching_group {
-            let group = &mut groups[index];
-            group.left = group.left.min(candidate.left);
-            group.right = group.right.max(candidate.right);
-            group.last_bottom = candidate.bottom;
-            group.center_min = group.center_min.min(candidate.center());
-            group.center_max = group.center_max.max(candidate.center());
-            group.max_width = group.max_width.max(candidate.width());
-            group.min_width = group.min_width.min(candidate.width());
-            group.max_line_height = group.max_line_height.max(candidate.max_line_height);
-            group.members.push(candidate);
-        } else {
-            groups.push(Group {
-                members: vec![candidate],
-                alignment,
-                left: candidate.left,
-                right: candidate.right,
-                last_bottom: candidate.bottom,
-                center_min: candidate.center(),
-                center_max: candidate.center(),
-                max_width: candidate.width(),
-                min_width: candidate.width(),
-                max_line_height: candidate.max_line_height,
-            });
-        }
-    }
+        .collect();
 
     let mut expansions = vec![None; overlays.len()];
-    for (group_id, group) in groups.into_iter().enumerate() {
+    for (group_id, group) in group_semantic_geometries(candidates)
+        .into_iter()
+        .enumerate()
+    {
         // Three independently matched blocks with materially varying widths and
         // a consistent center are strong evidence of verse rather than prose.
         if group.members.len() < 3 || group.min_width > group.max_width * 0.8 {
@@ -316,7 +232,7 @@ fn source_expansions(overlays: &[TranslationOverlay]) -> Vec<Option<SourceExpans
             group: group_id,
         };
         for member in group.members {
-            expansions[member.overlay_index] = Some(expansion);
+            expansions[member] = Some(expansion);
         }
     }
     expansions
@@ -418,7 +334,11 @@ fn source_anchored_layout(
         line.logical_text.push_str(&pending_actual_text);
     }
 
-    Ok(Some((lines, line_xs, line_ys)))
+    Ok(Some(AnchoredLayout {
+        lines,
+        line_xs,
+        line_ys,
+    }))
 }
 
 impl RenderBlock {
@@ -486,14 +406,22 @@ impl RenderBlock {
         )?;
         let used_source_anchor = anchored.is_some();
         let (lines, line_xs, line_ys, font_size) = if let Some(layout) = anchored {
-            let (lines, line_xs, line_ys) = layout;
+            let AnchoredLayout {
+                lines,
+                line_xs,
+                line_ys,
+            } = layout;
             (lines, line_xs, line_ys, font_size)
         } else {
             // Fit the whole block inside its opaque cover rect: tighten the
             // leading and, when the cover cannot hold even a tightened block,
             // shrink the font (never below MIN_FONT_SIZE). The cover rect
             // geometry itself is left unchanged.
-            let (mut lines, font_size, line_height) = fit_block_to_cover(
+            let FittedBlock {
+                lines,
+                font_size,
+                line_height,
+            } = fit_block_to_cover(
                 &overlay.translated,
                 rendered_width,
                 rendered_height,
@@ -501,31 +429,6 @@ impl RenderBlock {
                 language,
                 fonts,
             )?;
-
-            // The layout helpers already break within words at grapheme
-            // boundaries, so a residual over-wide line is a single unbreakable
-            // grapheme; it must never abort the whole translation. Re-layout
-            // any over-wide line's text so the rest of it still wraps, and
-            // keep the unbreakable unit.
-            let mut index = 0;
-            while index < lines.len() {
-                if lines[index].width <= rendered_width + 0.001 {
-                    index += 1;
-                    continue;
-                }
-                let over_wide = lines.remove(index);
-                let broken = layout_text_with_fonts(
-                    &over_wide.logical_text,
-                    rendered_width,
-                    font_size,
-                    language,
-                    fonts,
-                )?;
-                lines.splice(index..index, broken);
-                // The re-broken leading line can still be a single grapheme
-                // wider than the box; it is kept (it cannot be split further).
-                index += 1;
-            }
 
             let line_xs = lines
                 .iter()
@@ -651,12 +554,21 @@ fn fitted_line_height(lines: &[PositionedLine], font_size: f32, cover_height: f3
     (tight >= no_overlap_floor).then_some(tight)
 }
 
+/// A block reflowed to fit inside its cover rect.
+struct FittedBlock {
+    /// Placed lines in reading order.
+    lines: Vec<PositionedLine>,
+    /// Effective font size after any cover-driven reduction.
+    font_size: f32,
+    /// Line height used to space the lines.
+    line_height: f32,
+}
+
 /// Fit a reflowed block's lines inside its cover rect.
 ///
 /// The natural leading is tightened when the block is taller than the cover;
 /// when the cover cannot hold even a tightened block the font size is reduced
-/// (never below MIN_FONT_SIZE) and the block is re-laid out. Returns the
-/// lines, the effective font size, and the line height to space them with.
+/// (never below MIN_FONT_SIZE) and the block is re-laid out.
 fn fit_block_to_cover(
     text: &str,
     rendered_width: f32,
@@ -664,7 +576,7 @@ fn fit_block_to_cover(
     font_size: f32,
     language: Option<&str>,
     fonts: &FontCollection,
-) -> Result<(Vec<PositionedLine>, f32, f32)> {
+) -> Result<FittedBlock> {
     let layout_at = |size: f32| -> Result<(Vec<PositionedLine>, Option<f32>)> {
         let lines = layout_text_with_fonts(text, rendered_width, size, language, fonts)?;
         let fit = fitted_line_height(&lines, size, cover_height);
@@ -673,7 +585,11 @@ fn fit_block_to_cover(
 
     let (lines, fit) = layout_at(font_size)?;
     if let Some(line_height) = fit {
-        return Ok((lines, font_size, line_height));
+        return Ok(FittedBlock {
+            lines,
+            font_size,
+            line_height,
+        });
     }
 
     // The cover cannot hold the natural block: shrink the font (respecting
@@ -708,7 +624,11 @@ fn fit_block_to_cover(
             .map(|line| (line.ascent + line.descent) * 1.1)
             .fold(low * LINE_HEIGHT_FACTOR, f32::max)
     });
-    Ok((lines, low, line_height))
+    Ok(FittedBlock {
+        lines,
+        font_size: low,
+        line_height,
+    })
 }
 
 /// Horizontal extent of a block's placed lines. Source-anchored verse lines
@@ -1020,16 +940,6 @@ impl PdfOverlay {
             .map_err(|e| Error::PdfSave(format!("Failed to save PDF: {e}")))?;
 
         Ok(output)
-    }
-
-    /// Compatibility alias for creating a translated single-page PDF.
-    pub fn create_translated_page(
-        &self,
-        pdf_bytes: &[u8],
-        page_num: usize,
-        overlays: &[TranslationOverlay],
-    ) -> Result<Vec<u8>> {
-        self.apply_overlays(pdf_bytes, page_num, overlays)
     }
 
     /// Create PDF content stream for overlays.
@@ -1878,8 +1788,6 @@ mod tests {
     ) -> TranslationOverlay {
         TranslationOverlay {
             bbox,
-            original: "source".to_string(),
-
             translated: translated.to_string(),
             font_size,
             alignment: TextAlignment::Left,

@@ -23,6 +23,34 @@ use pdf_translator_core::{LanguageOption, source_languages};
 
 use crate::state::ViewMode;
 
+/// Shared prev/next page navigation for the templates that render the
+/// `pagination` partial. Clamps navigation to the valid page range.
+#[derive(Clone, Copy, Debug)]
+pub struct PageNav {
+    page: usize,
+    page_count: usize,
+}
+
+impl PageNav {
+    pub const fn new(page: usize, page_count: usize) -> Self {
+        Self { page, page_count }
+    }
+
+    /// Previous page number (clamped to 0).
+    pub const fn prev_page(&self) -> usize {
+        if self.page > 0 { self.page - 1 } else { 0 }
+    }
+
+    /// Next page number (clamped to last page).
+    pub const fn next_page(&self) -> usize {
+        if self.page + 1 < self.page_count {
+            self.page + 1
+        } else {
+            self.page
+        }
+    }
+}
+
 // =============================================================================
 // Full Page Templates
 // =============================================================================
@@ -62,6 +90,8 @@ pub struct AppTemplate {
     pub is_oob: bool,
     /// Auto-translate on navigation
     pub auto_translate: bool,
+    /// Shared prev/next page navigation (see `PageNav`).
+    pub nav: PageNav,
 }
 
 impl AppTemplate {
@@ -95,27 +125,10 @@ impl AppTemplate {
             current_color,
             viewer_class: view_mode.viewer_class(),
             view_translated_only: view_mode.is_translated_only(),
-            view_mode: if view_mode.is_translated_only() {
-                "translated"
-            } else {
-                "both"
-            },
+            view_mode: view_mode.query_value(),
             is_oob: false, // Initial page render doesn't use OOB
             auto_translate,
-        }
-    }
-
-    /// Previous page number (clamped to 0). Used in pagination template.
-    pub const fn prev_page(&self) -> usize {
-        if self.page > 0 { self.page - 1 } else { 0 }
-    }
-
-    /// Next page number (clamped to last page). Used in pagination template.
-    pub const fn next_page(&self) -> usize {
-        if self.page + 1 < self.page_count {
-            self.page + 1
-        } else {
-            self.page
+            nav: PageNav::new(page, page_count),
         }
     }
 }
@@ -146,6 +159,8 @@ pub struct ViewerFragmentTemplate {
     pub is_oob: bool,
     /// Auto-translate on navigation
     pub auto_translate: bool,
+    /// Shared prev/next page navigation (see `PageNav`).
+    pub nav: PageNav,
 }
 
 impl ViewerFragmentTemplate {
@@ -167,27 +182,10 @@ impl ViewerFragmentTemplate {
             has_any_translations,
             viewer_class: view_mode.viewer_class(),
             view_translated_only: view_mode.is_translated_only(),
-            view_mode: if view_mode.is_translated_only() {
-                "translated"
-            } else {
-                "both"
-            },
+            view_mode: view_mode.query_value(),
             is_oob: true, // Fragment responses need OOB swaps
             auto_translate,
-        }
-    }
-
-    /// Previous page number (clamped to 0). Used in pagination template.
-    pub const fn prev_page(&self) -> usize {
-        if self.page > 0 { self.page - 1 } else { 0 }
-    }
-
-    /// Next page number (clamped to last page). Used in pagination template.
-    pub const fn next_page(&self) -> usize {
-        if self.page + 1 < self.page_count {
-            self.page + 1
-        } else {
-            self.page
+            nav: PageNav::new(page, page_count),
         }
     }
 }
@@ -337,6 +335,8 @@ pub struct ViewModeTemplate {
     pub view_mode: &'static str,
     /// Pagination is emitted as an out-of-band refresh.
     pub is_oob: bool,
+    /// Shared prev/next page navigation (see `PageNav`).
+    pub nav: PageNav,
 }
 
 impl ViewModeTemplate {
@@ -356,24 +356,9 @@ impl ViewModeTemplate {
             auto_translate,
             viewer_class: view_mode.viewer_class(),
             view_translated_only: view_mode.is_translated_only(),
-            view_mode: if view_mode.is_translated_only() {
-                "translated"
-            } else {
-                "both"
-            },
+            view_mode: view_mode.query_value(),
             is_oob: true,
-        }
-    }
-
-    pub const fn prev_page(&self) -> usize {
-        if self.page > 0 { self.page - 1 } else { 0 }
-    }
-
-    pub const fn next_page(&self) -> usize {
-        if self.page + 1 < self.page_count {
-            self.page + 1
-        } else {
-            self.page
+            nav: PageNav::new(page, page_count),
         }
     }
 }

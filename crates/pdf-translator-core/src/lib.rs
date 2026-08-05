@@ -15,9 +15,9 @@ pub mod util;
 
 pub use cache::{CacheKey, TranslationCache};
 pub use config::{
-    AppConfig, DEFAULT_SOURCE_LANG, DEFAULT_TARGET_LANG, DEFAULT_TEXT_COLOR, FontPackConfig,
-    FontPackKind, Lang, LanguageOption, TextColor, TranslatorCacheIdentity, TranslatorConfig,
-    flag_for_lang, source_languages, target_languages,
+    AppConfig, DEFAULT_SOURCE_LANG, DEFAULT_TARGET_LANG, FontPackConfig, FontPackKind, Lang,
+    LanguageOption, TextColor, TranslatorCacheIdentity, TranslatorConfig, source_languages,
+    target_languages,
 };
 pub use error::{Error, Result};
 pub use pdf::{BoundingBox, OverlayOptions, PageRenderer, PdfDocument, PdfOverlay, TextBlock};
@@ -124,12 +124,6 @@ impl PdfTranslator {
         let translator = create_translator(&config.translator)?;
         let cache = TranslationCache::new(&config.cache)?;
         Self::from_parts(translator, cache, config, font_registry)
-    }
-
-    /// Create with a shared translation cache.
-    pub fn with_cache(config: AppConfig, cache: TranslationCache) -> Result<Self> {
-        let font_registry = FontRegistry::from_config(&config)?;
-        Self::with_cache_and_font_registry(config, cache, font_registry)
     }
 
     /// Create with shared translation cache and a previously loaded font snapshot.
@@ -278,7 +272,6 @@ impl PdfTranslator {
 
             overlays.push(pdf::overlay::TranslationOverlay {
                 bbox: block.bbox,
-                original: block.text,
                 translated,
                 font_size: block.font_size,
                 alignment: block.alignment,
@@ -298,7 +291,7 @@ impl PdfTranslator {
         let font_registry = self.font_registry.clone();
         let pdf_bytes = match tokio::task::spawn_blocking(move || {
             let overlay = PdfOverlay::from_registry(overlay_options, &font_registry);
-            overlay.create_translated_page(overlay_pdf_data.as_slice(), page_num, &overlays)
+            overlay.apply_overlays(overlay_pdf_data.as_slice(), page_num, &overlays)
         })
         .await
         {
@@ -333,39 +326,8 @@ impl PdfTranslator {
         })
     }
 
-    /// Translate all pages and combine into a single PDF
-    pub async fn translate_document(
-        &self,
-        doc: &PdfDocument,
-        progress_callback: Option<Box<dyn Fn(usize, usize) + Send>>,
-    ) -> Result<Vec<u8>> {
-        let total_pages = doc.page_count();
-        let mut translated_pages = Vec::with_capacity(total_pages);
-
-        for page_num in 0..total_pages {
-            let result = self.translate_page(doc, page_num).await?;
-            translated_pages.push(result.pdf_bytes);
-
-            if let Some(callback) = &progress_callback {
-                callback(page_num + 1, total_pages);
-            }
-        }
-
-        tokio::task::spawn_blocking(move || pdf::overlay::combine_pdfs(&translated_pages))
-            .await
-            .map_err(|_| Error::PdfOverlay("PDF combination worker failed".to_string()))?
-    }
-
     pub const fn config(&self) -> &AppConfig {
         &self.config
-    }
-
-    pub fn translator_info(&self) -> translator::TranslatorInfo {
-        self.translator.info()
-    }
-
-    pub fn clear_cache(&self) {
-        self.cache.clear();
     }
 }
 
@@ -397,32 +359,11 @@ mod tests {
         }
     }
 
-    fn assert_unsupported(result: Result<PdfTranslator>, target: &str) {
-        assert!(matches!(
-            result,
-            Err(Error::PdfUnsupportedTargetLanguage(language)) if language == target
-        ));
-    }
-
     #[test]
     fn test_default_config() {
         let config = AppConfig::default();
         assert_eq!(config.source_lang.as_str(), "fr");
         assert_eq!(config.target_lang.as_str(), "en");
-    }
-
-    #[test]
-    fn every_constructor_rejects_unsupported_output_language() -> Result<()> {
-        let config = config_with_target("xx");
-
-        assert_unsupported(PdfTranslator::new(config.clone()), "xx");
-
-        let cache = TranslationCache::new(&config.cache)?;
-        assert_unsupported(PdfTranslator::with_cache(config.clone(), cache), "xx");
-
-        let translator = create_translator(&config.translator)?;
-        assert_unsupported(PdfTranslator::with_translator(translator, config), "xx");
-        Ok(())
     }
 
     #[test]
@@ -439,17 +380,16 @@ mod tests {
     }
 
     #[test]
-    fn arabic_is_an_enabled_render_target_with_a_flag() {
+    fn arabic_is_an_enabled_render_target() {
         assert!(
             target_languages()
                 .iter()
                 .any(|language| language.code == "ar" && language.name == "Arabic")
         );
-        assert_eq!(flag_for_lang("ar"), "🇸🇦");
         assert!(PdfTranslator::new(config_with_target("ar")).is_ok());
     }
     #[test]
-    fn proven_broad_script_targets_have_consistent_source_options_and_flags() {
+    fn proven_broad_script_targets_have_consistent_source_options() {
         for (code, name, flag) in [
             ("el", "Greek", "🇬🇷"),
             ("ru", "Russian", "🇷🇺"),
@@ -465,7 +405,6 @@ mod tests {
             assert!(source_languages().iter().any(|language| {
                 language.code == code && language.name == name && language.flag == flag
             }));
-            assert_eq!(flag_for_lang(code), flag);
             assert!(PdfTranslator::new(config_with_target(code)).is_ok());
         }
     }

@@ -11,8 +11,8 @@
 use async_trait::async_trait;
 use lopdf::{Dictionary, Document as LoDocument, Object, Stream};
 use pdf_translator_core::{
-    AppConfig, CacheKey, Error, FontPackConfig, FontPackKind, Lang, OverlayOptions, PdfDocument,
-    PdfOverlay, PdfTranslator, Result, Translator, TranslatorCacheIdentity,
+    AppConfig, Error, FontPackConfig, FontPackKind, Lang, OverlayOptions, PdfDocument, PdfOverlay,
+    PdfTranslator, Result, Translator, TranslatorCacheIdentity,
     pdf::{BoundingBox, PageRenderer, SourceLineStructure, TextAlignment, TranslationOverlay},
     translator::TranslatorInfo,
 };
@@ -67,11 +67,7 @@ impl Translator for MockTranslator {
     }
 
     fn info(&self) -> TranslatorInfo {
-        TranslatorInfo {
-            name: "mock",
-            requires_api_key: false,
-            supports_auto_detect: false,
-        }
+        TranslatorInfo { name: "mock" }
     }
 }
 
@@ -94,8 +90,6 @@ impl Translator for ArabicMockTranslator {
     fn info(&self) -> TranslatorInfo {
         TranslatorInfo {
             name: "mock-arabic",
-            requires_api_key: false,
-            supports_auto_detect: false,
         }
     }
 }
@@ -123,8 +117,6 @@ impl Translator for StructuredMockTranslator {
     fn info(&self) -> TranslatorInfo {
         TranslatorInfo {
             name: "mock-structured",
-            requires_api_key: false,
-            supports_auto_detect: false,
         }
     }
 }
@@ -407,7 +399,6 @@ fn arabic_overlay_extracts_exact_logical_actual_text() {
     let translated = "مَرْحَبًا — PDF 2.0 / الإصدار ٢٠٢٦!";
     let overlay = TranslationOverlay {
         bbox: BoundingBox::new(40.0, 40.0, 300.0, 120.0),
-        original: "source".into(),
         translated: translated.into(),
         font_size: 18.0,
         alignment: TextAlignment::Right,
@@ -419,7 +410,7 @@ fn arabic_overlay_extracts_exact_logical_actual_text() {
         font_size: Some(18.0),
         ..Default::default()
     })
-    .create_translated_page(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, 0, &[overlay])
     .expect("Arabic overlay should produce a valid PDF");
     let mut document = LoDocument::load_mem(&output).expect("output PDF parses");
     let expected = translated.encode_utf16().flat_map(u16::to_be_bytes).fold(
@@ -480,7 +471,6 @@ fn rotated_cropped_overlay_extracts_exact_text_and_page_geometry() {
     let translated = "الإصدار ٢.٠ — rotated PDF";
     let overlay = TranslationOverlay {
         bbox: BoundingBox::new(50.0, 40.0, 350.0, 100.0),
-        original: "source".into(),
         translated: translated.into(),
         font_size: 18.0,
         alignment: TextAlignment::Right,
@@ -492,7 +482,7 @@ fn rotated_cropped_overlay_extracts_exact_text_and_page_geometry() {
         font_size: Some(18.0),
         ..Default::default()
     })
-    .create_translated_page(&inherited_geometry_pdf(), 0, &[overlay])
+    .apply_overlays(&inherited_geometry_pdf(), 0, &[overlay])
     .expect("rotated cropped overlay");
     let document = PdfDocument::from_bytes(output).expect("generated PDF opens");
     let extracted = pdf_translator_core::pdf::TextExtractor::new(&document)
@@ -566,7 +556,6 @@ fn blank_arabic_overlay_has_local_ink_and_right_anchor() {
     let bbox = BoundingBox::new(40.0, 40.0, 260.0, 120.0);
     let overlay = TranslationOverlay {
         bbox,
-        original: "source".into(),
         translated: "مَرْحَبًا Hello ١٢٣".into(),
         font_size: 20.0,
         alignment: TextAlignment::Left,
@@ -578,7 +567,7 @@ fn blank_arabic_overlay_has_local_ink_and_right_anchor() {
         font_size: Some(20.0),
         ..Default::default()
     })
-    .create_translated_page(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, 0, &[overlay])
     .expect("Arabic output");
     let rendered = PdfDocument::from_bytes(output).expect("output parse");
     let image = PageRenderer::with_scale(&rendered, 1.0)
@@ -624,7 +613,6 @@ fn joined_arabic_raster_differs_from_zwnj_disconnected_letters() {
     let render_mask = |translated: &str| {
         let overlay = TranslationOverlay {
             bbox,
-            original: "source".into(),
             translated: translated.into(),
             font_size: 36.0,
             alignment: TextAlignment::Left,
@@ -636,7 +624,7 @@ fn joined_arabic_raster_differs_from_zwnj_disconnected_letters() {
             font_size: Some(36.0),
             ..Default::default()
         })
-        .create_translated_page(&bytes, 0, &[overlay])
+        .apply_overlays(&bytes, 0, &[overlay])
         .expect("Arabic output");
         let rendered = PdfDocument::from_bytes(output).expect("output parse");
         let image = PageRenderer::with_scale(&rendered, 2.0)
@@ -678,7 +666,6 @@ fn blank_narrow_arabic_wraps_into_right_anchored_bands() {
     let bbox = BoundingBox::new(80.0, 30.0, 220.0, 180.0);
     let overlay = TranslationOverlay {
         bbox,
-        original: "source".into(),
         translated: "العربية لغة جميلة وممتعة للقراءة والكتابة".into(),
         font_size: 20.0,
         alignment: TextAlignment::Left,
@@ -690,7 +677,7 @@ fn blank_narrow_arabic_wraps_into_right_anchored_bands() {
         font_size: Some(20.0),
         ..Default::default()
     })
-    .create_translated_page(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, 0, &[overlay])
     .expect("wrapped Arabic output");
     let rendered = PdfDocument::from_bytes(output).expect("output parse");
     let image = PageRenderer::with_scale(&rendered, 1.0)
@@ -755,7 +742,6 @@ fn hebrew_niqqud_mixed_bidi_raster_and_exact_extraction() {
     let bbox = BoundingBox::new(40.0, 40.0, 300.0, 120.0);
     let overlay = TranslationOverlay {
         bbox,
-        original: "source".into(),
         translated: translated.into(),
         font_size: 20.0,
         alignment: TextAlignment::Left,
@@ -767,7 +753,7 @@ fn hebrew_niqqud_mixed_bidi_raster_and_exact_extraction() {
         font_size: Some(20.0),
         ..Default::default()
     })
-    .create_translated_page(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, 0, &[overlay])
     .expect("Hebrew mixed-bidi output");
 
     let document = LoDocument::load_mem(&output).expect("Hebrew PDF parses");
@@ -816,7 +802,6 @@ fn greek_cyrillic_symbols_raster_extract_and_embed_only_used_faces() {
     let translated = "Ελληνικά ⏱ Русский; Українська; Български";
     let overlay = TranslationOverlay {
         bbox: BoundingBox::new(30.0, 40.0, 370.0, 130.0),
-        original: "source".into(),
         translated: translated.into(),
         font_size: 17.0,
         alignment: TextAlignment::Left,
@@ -827,7 +812,7 @@ fn greek_cyrillic_symbols_raster_extract_and_embed_only_used_faces() {
         font_size: Some(17.0),
         ..Default::default()
     })
-    .create_translated_page(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, 0, &[overlay])
     .expect("Greek/Cyrillic/Symbols output");
 
     let document = LoDocument::load_mem(&output).expect("broad output parses");
@@ -873,19 +858,19 @@ fn assert_optional_pack_raster_and_extracts(
     let mut config = test_config();
     config.target_lang = Lang::new(target);
     config.font_packs = vec![FontPackConfig { kind, path }];
-    config
-        .validate_target_language()
+    let registry = pdf_translator_core::FontRegistry::from_config(&config)
+        .expect("validated optional pack registry");
+    registry
+        .validate_target_language(&config.target_lang)
         .expect("optional target is enabled by its validated pack");
     assert!(
-        config
+        registry
             .available_target_languages()
-            .expect("validated target list")
             .iter()
             .any(|language| language.code == target)
     );
     let overlay = TranslationOverlay {
         bbox: BoundingBox::new(40.0, 40.0, 340.0, 130.0),
-        original: "source".to_string(),
         translated: translated.to_string(),
         font_size: 24.0,
         alignment: TextAlignment::Left,
@@ -992,7 +977,6 @@ fn mixed_overlay_has_two_structural_type0_fonts() {
     let bytes = blank_pdf();
     let overlay = TranslationOverlay {
         bbox: BoundingBox::new(40.0, 40.0, 300.0, 140.0),
-        original: "source".into(),
         translated: "مَرْحَبًا Hello ١٢٣".into(),
         font_size: 20.0,
         alignment: TextAlignment::Left,
@@ -1004,7 +988,7 @@ fn mixed_overlay_has_two_structural_type0_fonts() {
         font_size: Some(20.0),
         ..Default::default()
     })
-    .create_translated_page(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, 0, &[overlay])
     .expect("mixed output");
     let document = LoDocument::load_mem(&output).expect("lopdf parse");
     let structure = format!("{:?}", document.objects);
@@ -1468,39 +1452,6 @@ async fn test_force_bypasses_cache() {
     assert!(!forced.from_cache, "Forced translation should bypass cache");
 }
 
-#[tokio::test]
-async fn test_cache_key_uniqueness() {
-    let lang_en = Lang::new("en");
-    let lang_fr = Lang::new("fr");
-
-    let translator = TranslatorCacheIdentity::new("mock", "local", "deterministic");
-    let color = pdf_translator_core::TextColor::default();
-    let key1 = CacheKey::from_page("doc1", 0, "Hello", &translator, &lang_fr, &lang_en, color);
-    let key2 = CacheKey::from_page("doc1", 0, "Hello", &translator, &lang_fr, &lang_en, color);
-    let key3 = CacheKey::from_page("doc1", 1, "Hello", &translator, &lang_fr, &lang_en, color);
-    let key4 = CacheKey::from_page("doc1", 0, "World", &translator, &lang_fr, &lang_en, color);
-    let key5 = CacheKey::from_page("doc1", 0, "Hello", &translator, &lang_en, &lang_fr, color);
-    let remote = TranslatorCacheIdentity::new("mock", "remote", "deterministic");
-    let other_model = TranslatorCacheIdentity::new("mock", "local", "other-model");
-    let key6 = CacheKey::from_page("doc1", 0, "Hello", &remote, &lang_fr, &lang_en, color);
-    let key7 = CacheKey::from_page("doc1", 0, "Hello", &other_model, &lang_fr, &lang_en, color);
-
-    // Same inputs should produce same key
-    assert_eq!(key1.as_str(), key2.as_str());
-
-    // Different page should produce different key
-    assert_ne!(key1.as_str(), key3.as_str());
-
-    // Different content should produce different key
-    assert_ne!(key1.as_str(), key4.as_str());
-
-    // Different target language should produce different key
-    assert_ne!(key1.as_str(), key5.as_str());
-
-    assert_ne!(key1.as_str(), key6.as_str());
-    assert_ne!(key1.as_str(), key7.as_str());
-}
-
 // =============================================================================
 // PDF Overlay Tests
 // =============================================================================
@@ -1512,7 +1463,7 @@ fn test_overlay_creates_valid_pdf() {
     let overlay = PdfOverlay::new(options);
 
     // Create overlay with empty translations (just tests PDF manipulation)
-    let result = overlay.create_translated_page(doc.bytes(), 0, &[]);
+    let result = overlay.apply_overlays(doc.bytes(), 0, &[]);
     assert!(
         result.is_ok(),
         "Should create overlay PDF: {:?}",
@@ -1535,7 +1486,6 @@ fn test_overlay_with_translation() {
     // Create a simple translation overlay
     let overlays = vec![pdf_translator_core::pdf::overlay::TranslationOverlay {
         bbox: pdf_translator_core::pdf::BoundingBox::new(100.0, 100.0, 300.0, 120.0),
-        original: "Test text".to_string(),
         translated: "Translated text".to_string(),
         font_size: 12.0,
         alignment: pdf_translator_core::pdf::TextAlignment::Left,
@@ -1544,7 +1494,7 @@ fn test_overlay_with_translation() {
     }];
 
     let pdf_bytes = overlay
-        .create_translated_page(doc.bytes(), 0, &overlays)
+        .apply_overlays(doc.bytes(), 0, &overlays)
         .expect("Should create overlay with translations");
 
     // The output must be a real, structurally sound PDF: parse it and inspect
@@ -1602,7 +1552,7 @@ fn test_overlay_with_translation() {
 fn translated_page_materializes_inherited_geometry_and_resources() {
     let input = inherited_geometry_pdf();
     let output = PdfOverlay::new(OverlayOptions::default())
-        .create_translated_page(&input, 0, &[])
+        .apply_overlays(&input, 0, &[])
         .expect("inherited page should produce a standalone PDF");
     let parsed = LoDocument::load_mem(&output).expect("output should parse");
     let page_id = *parsed.get_pages().get(&1).expect("output page");
@@ -1630,7 +1580,6 @@ fn translated_overlay_is_searchable_as_unicode() {
     let translated = "Žlutý café";
     let overlays = vec![pdf_translator_core::pdf::overlay::TranslationOverlay {
         bbox: pdf_translator_core::pdf::BoundingBox::new(40.0, 40.0, 500.0, 90.0),
-        original: "source".to_string(),
         translated: translated.to_string(),
         font_size: 16.0,
         alignment: pdf_translator_core::pdf::TextAlignment::Left,
@@ -1638,7 +1587,7 @@ fn translated_overlay_is_searchable_as_unicode() {
         source_line_structure: SourceLineStructure::Visual,
     }];
     let output = PdfOverlay::new(OverlayOptions::default())
-        .create_translated_page(doc.bytes(), 0, &overlays)
+        .apply_overlays(doc.bytes(), 0, &overlays)
         .expect("Unicode overlay should be created");
     let output_doc = PdfDocument::from_bytes(output).expect("overlay output should open");
     let blocks = pdf_translator_core::pdf::TextExtractor::new(&output_doc).extract_page_blocks(0);
@@ -1725,7 +1674,7 @@ fn test_invalid_page_number() {
 
     // Try to access a page that doesn't exist
     let page_count = doc.page_count();
-    let result = overlay.create_translated_page(doc.bytes(), page_count + 100, &[]);
+    let result = overlay.apply_overlays(doc.bytes(), page_count + 100, &[]);
 
     assert!(result.is_err(), "Should fail for invalid page number");
 }

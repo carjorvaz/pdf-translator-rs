@@ -2,7 +2,6 @@
 
 use super::{ViewPageQuery, page_index};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use axum::response::Redirect;
 use std::sync::Arc;
 
@@ -23,10 +22,11 @@ pub async fn view_page_redirect(
     Query(query): Query<ViewPageQuery>,
 ) -> RouteResult<Redirect> {
     let suffix = match query.mode.as_deref() {
-        Some("both") => "?mode=both",
-        Some("translated") => "?mode=translated",
-        Some(_) => return Err((StatusCode::BAD_REQUEST, "Invalid view mode".to_string())),
-        None => "",
+        None => String::new(),
+        Some(mode) => format!(
+            "?mode={}",
+            ViewMode::from_query(Some(mode), ViewMode::default())?.query_value()
+        ),
     };
     Ok(Redirect::permanent(&format!(
         "/view/{session_id}/1{suffix}"
@@ -77,12 +77,7 @@ pub async fn view_page(
         .or_not_found("Session not found")?;
 
     validate_page(page, page_count)?;
-    let view_mode = match query.mode.as_deref() {
-        Some("both") => ViewMode::Both,
-        Some("translated") => ViewMode::TranslatedOnly,
-        Some(_) => return Err((StatusCode::BAD_REQUEST, "Invalid view mode".to_string())),
-        None => default_view_mode,
-    };
+    let view_mode = ViewMode::from_query(query.mode.as_deref(), default_view_mode)?;
 
     Ok(AppTemplate::at_page(
         session_id,

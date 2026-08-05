@@ -481,8 +481,6 @@ impl Translator for OpenAiTranslator {
     fn info(&self) -> TranslatorInfo {
         TranslatorInfo {
             name: "OpenAI Compatible",
-            requires_api_key: false, // Optional for local servers
-            supports_auto_detect: true,
         }
     }
 
@@ -506,11 +504,6 @@ impl Translator for OpenAiTranslator {
         }
 
         self.request_with_retry(text, source, target).await
-    }
-
-    fn is_available(&self) -> bool {
-        // For local servers, we don't require an API key
-        true
     }
 }
 

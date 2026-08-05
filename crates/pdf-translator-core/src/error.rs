@@ -9,10 +9,6 @@ pub enum Error {
     #[error("failed to open PDF: {0}")]
     PdfOpen(String),
 
-    /// Failed to load the PDFium library
-    #[error("failed to load PDFium library: {0}")]
-    PdfiumLoad(String),
-
     /// Invalid page number requested
     #[error("invalid page number {page} (document has {total} pages)")]
     PdfInvalidPage { page: usize, total: usize },
@@ -75,10 +71,6 @@ pub enum Error {
     #[error("failed to initialize cache: {0}")]
     CacheInit(String),
 
-    /// Failed to read from cache
-    #[error("failed to read from cache: {0}")]
-    CacheRead(String),
-
     /// Failed to write to cache
     #[error("failed to write to cache: {0}")]
     CacheWrite(String),
@@ -97,10 +89,6 @@ pub enum Error {
     /// Invalid configuration value
     #[error("invalid config value for '{field}': {reason}")]
     ConfigInvalid { field: String, reason: String },
-
-    /// Missing required configuration field
-    #[error("missing required config field: {0}")]
-    ConfigMissing(String),
 
     // ==========================================================================
     // I/O Errors

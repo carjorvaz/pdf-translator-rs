@@ -10,7 +10,7 @@ use tracing::{debug, warn};
 use crate::error::{Error, Result};
 
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
-const CACHE_KEY_LEN: usize = 32;
+const CACHE_KEY_LEN: usize = 64;
 const TEMP_PREFIX: &str = ".tmp-";
 
 /// Default maximum total size of the on-disk cache: 512 MiB.
@@ -203,25 +203,6 @@ impl DiskCache {
         self.get(key).is_some()
     }
 
-    pub fn remove(&self, key: &str) -> Result<()> {
-        let path = self.validated_key_path(key)?;
-        let _guard = self
-            .inner
-            .operations
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        match fs::remove_file(&path) {
-            Ok(()) => sync_directory(&self.inner.path)
-                .map_err(|error| Error::CacheWrite(format!("Failed to persist removal: {error}"))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(Error::CacheWrite(format!(
-                "Failed to remove {}: {error}",
-                path.display()
-            ))),
-        }
-    }
-
     pub fn clear(&self) -> Result<()> {
         let _guard = self
             .inner
@@ -260,18 +241,8 @@ impl DiskCache {
         Ok(())
     }
 
-    pub fn size_on_disk(&self) -> u64 {
-        self.cache_files()
-            .filter_map(|entry| entry.metadata().ok().map(|m| m.len()))
-            .sum()
-    }
-
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.cache_files().count()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     fn key_path(&self, key: &str) -> Option<PathBuf> {
@@ -281,7 +252,7 @@ impl DiskCache {
     fn validated_key_path(&self, key: &str) -> Result<PathBuf> {
         self.key_path(key).ok_or_else(|| {
             Error::CacheWrite(
-                "Cache key must be exactly 32 lowercase hexadecimal characters".into(),
+                "Cache key must be exactly 64 lowercase hexadecimal characters".into(),
             )
         })
     }
@@ -474,12 +445,12 @@ fn sync_directory(_path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    const KEY: &str = "0123456789abcdef0123456789abcdef";
-    const OTHER_KEY: &str = "fedcba9876543210fedcba9876543210";
-    const THIRD_KEY: &str = "abcdef0123456789abcdef0123456789";
+    const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const OTHER_KEY: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const THIRD_KEY: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
     #[test]
-    fn entries_persist_and_can_be_replaced_and_removed() {
+    fn entries_persist_and_can_be_replaced() {
         let directory = tempfile::tempdir().expect("temp directory");
         let cache = DiskCache::new(directory.path()).expect("cache");
 
@@ -487,14 +458,10 @@ mod tests {
         cache.insert(KEY, b"second").expect("replacement insert");
         assert_eq!(cache.get(KEY).as_deref(), Some(b"second".as_slice()));
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.size_on_disk(), 6);
 
         drop(cache);
         let reopened = DiskCache::new(directory.path()).expect("reopen cache");
         assert_eq!(reopened.get(KEY).as_deref(), Some(b"second".as_slice()));
-        reopened.remove(KEY).expect("remove");
-        reopened.remove(KEY).expect("idempotent remove");
-        assert!(reopened.is_empty());
     }
 
     #[test]
@@ -552,7 +519,6 @@ mod tests {
 
         assert!(cache.insert("../outside", b"overwrite").is_err());
         assert_eq!(cache.get("../outside"), None);
-        assert!(cache.remove("../outside").is_err());
         assert_eq!(fs::read(outside).expect("outside contents"), b"keep");
     }
 
@@ -566,7 +532,7 @@ mod tests {
 
         cache.clear().expect("clear");
 
-        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
         assert_eq!(
             fs::read(directory.path().join("README")).expect("unowned contents"),
             b"unowned"
@@ -615,7 +581,6 @@ mod tests {
             Some(b"cccccccc".as_slice())
         );
         assert_eq!(cache.len(), 2);
-        assert_eq!(cache.size_on_disk(), 16);
     }
 
     #[test]

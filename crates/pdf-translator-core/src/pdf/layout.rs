@@ -27,7 +27,9 @@ pub(super) struct PositionedLine {
     pub logical_text: String,
     pub glyphs: Vec<PositionedGlyph>,
     pub width: f32,
-    #[allow(dead_code)] // Retained as shaped-line metadata and asserted in bidi regressions.
+    /// Whether the line's base paragraph level is right-to-left; drives
+    /// source-anchored alignment in overlay.rs and is asserted in bidi
+    /// regressions.
     pub is_rtl: bool,
     pub ascent: f32,
     pub descent: f32,
@@ -205,7 +207,7 @@ fn shape_line(
 
     for run in visual_runs {
         let rtl = bidi.levels[run.start].is_rtl();
-        let mut font_runs = itemize_font_runs(text, run.clone(), rtl, fonts)?;
+        let mut font_runs = itemize_font_runs(text, run.clone(), fonts)?;
         if rtl {
             font_runs.reverse();
         }
@@ -269,7 +271,6 @@ fn shape_line(
 fn itemize_font_runs(
     text: &str,
     range: Range<usize>,
-    _rtl: bool,
     fonts: &FontCollection,
 ) -> Result<Vec<FontRun>> {
     let substring = &text[range.clone()];
