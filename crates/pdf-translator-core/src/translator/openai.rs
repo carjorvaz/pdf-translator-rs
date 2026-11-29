@@ -1,16 +1,15 @@
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
-use tracing::{debug, error, warn};
+use tracing::{Instrument, debug, error, info_span, warn};
 
 use super::traits::{Translator, TranslatorInfo};
-use crate::config::{Lang, TranslatorCacheIdentity};
+use crate::config::{Lang, MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, TranslatorCacheIdentity};
 use crate::error::{Error, Result};
 
-/// Default number of retry attempts
 pub const DEFAULT_RETRY_COUNT: u32 = 3;
-/// Default delay between retries in milliseconds
 pub const DEFAULT_RETRY_DELAY_MS: u64 = 1000;
 
 const MAX_SUCCESS_BODY_BYTES: usize = 1024 * 1024;
@@ -18,20 +17,103 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_RETRY_AFTER_SECONDS: u64 = 300;
 const DEFAULT_RATE_LIMIT_DELAY_SECONDS: u64 = 5;
 
-/// OpenAI-compatible API translator
-/// Works with: llama.cpp server, Ollama, DeepSeek, OpenAI, etc.
+/// Validated `http`/`https` API base URL with precomputed chat-completions
+/// endpoint and credential-stripped cache identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedApiBase {
+    raw: String,
+    chat_completions: reqwest::Url,
+    normalized_endpoint: String,
+}
+
+impl ValidatedApiBase {
+    pub fn parse(api_base: &str) -> Result<Self> {
+        let trimmed = api_base.trim();
+        // Reject empty authority up front: `url::Url` backtracks `http:///v1`
+        // into host `v1` and `http://?x` into a path-only URL.
+        let Some((_, authority)) = trimmed.split_once("://") else {
+            return Err(Error::ConfigInvalid {
+                field: "api_base".to_string(),
+                reason: format!("invalid URL: {trimmed}"),
+            });
+        };
+        if authority.is_empty() || authority.starts_with(['/', '?', '#', '\\']) {
+            return Err(Error::ConfigInvalid {
+                field: "api_base".to_string(),
+                reason: "URL has no host".to_string(),
+            });
+        }
+        let base_url = reqwest::Url::parse(trimmed).map_err(|_| Error::ConfigInvalid {
+            field: "api_base".to_string(),
+            reason: format!("invalid URL: {trimmed}"),
+        })?;
+        match base_url.scheme() {
+            "http" | "https" => {}
+            other => {
+                return Err(Error::ConfigInvalid {
+                    field: "api_base".to_string(),
+                    reason: format!("unsupported URL scheme '{other}' (expected http or https)"),
+                });
+            }
+        }
+        if base_url.host_str().is_none_or(str::is_empty) {
+            return Err(Error::ConfigInvalid {
+                field: "api_base".to_string(),
+                reason: "URL has no host".to_string(),
+            });
+        }
+
+        let mut join_base = base_url.clone();
+        if !join_base.path().ends_with('/') {
+            let path = format!("{}/", join_base.path());
+            join_base.set_path(&path);
+        }
+        let chat_completions =
+            join_base
+                .join("chat/completions")
+                .map_err(|_| Error::ConfigInvalid {
+                    field: "api_base".to_string(),
+                    reason: "cannot resolve chat completions endpoint".to_string(),
+                })?;
+
+        let mut normalized = base_url.clone();
+        let path = normalized.path().trim_end_matches('/').to_string();
+        normalized.set_path(if path.is_empty() { "/" } else { &path });
+        let _ = normalized.set_username("");
+        let _ = normalized.set_password(None);
+        normalized.set_query(None);
+        normalized.set_fragment(None);
+        let normalized_endpoint = normalized.as_str().trim_end_matches('/').to_string();
+
+        Ok(Self {
+            raw: base_url.to_string(),
+            chat_completions,
+            normalized_endpoint,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    pub const fn chat_completions_url(&self) -> &reqwest::Url {
+        &self.chat_completions
+    }
+
+    pub fn normalized_endpoint(&self) -> &str {
+        &self.normalized_endpoint
+    }
+}
+
+/// OpenAI-compatible HTTP translator supporting llama.cpp, Ollama, DeepSeek,
+/// and OpenAI endpoints.
 pub struct OpenAiTranslator {
     client: Client,
-    /// Base URL for the API (e.g., "http://localhost:8080/v1")
-    pub api_base: String,
-    /// Optional API key for authentication
-    pub api_key: Option<String>,
-    /// Model identifier
-    pub model: String,
-    /// Number of retry attempts
-    pub retry_count: u32,
-    /// Delay between retries in milliseconds
-    pub retry_delay_ms: u64,
+    api_base: ValidatedApiBase,
+    api_key: Option<String>,
+    model: String,
+    retry_count: u32,
+    retry_delay_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,51 +148,6 @@ struct ResponseMessage {
     content: String,
 }
 
-/// Validate an API base URL: it must parse, use `http` or `https`, and have
-/// a host. Anything else (file://, ftp://, data:, missing host, ...) is
-/// rejected before any HTTP client or request is built.
-fn parse_api_base(api_base: &str) -> Result<reqwest::Url> {
-    let trimmed = api_base.trim();
-    // Reject an empty authority up front: url::Url backtracks "http:///v1"
-    // into a host of "v1" (and "http://?x" into a path-only URL), so the
-    // parsed host check below cannot see that no authority was given.
-    let Some((_, authority)) = trimmed.split_once("://") else {
-        return Err(Error::ConfigInvalid {
-            field: "api_base".to_string(),
-            reason: format!("invalid URL: {trimmed}"),
-        });
-    };
-    if authority.is_empty() || authority.starts_with(['/', '?', '#', '\\']) {
-        return Err(Error::ConfigInvalid {
-            field: "api_base".to_string(),
-            reason: "URL has no host".to_string(),
-        });
-    }
-    let url = reqwest::Url::parse(trimmed).map_err(|_| Error::ConfigInvalid {
-        field: "api_base".to_string(),
-        reason: format!("invalid URL: {trimmed}"),
-    })?;
-    match url.scheme() {
-        "http" | "https" => {}
-        other => {
-            return Err(Error::ConfigInvalid {
-                field: "api_base".to_string(),
-                reason: format!("unsupported URL scheme '{other}' (expected http or https)"),
-            });
-        }
-    }
-    if url.host_str().is_none_or(str::is_empty) {
-        return Err(Error::ConfigInvalid {
-            field: "api_base".to_string(),
-            reason: "URL has no host".to_string(),
-        });
-    }
-    Ok(url)
-}
-
-/// Remove at most ONE pair of matching outer quotes (both `'` or both `"`)
-/// from a translation. Interior quotes and unmatched quote characters are
-/// left intact.
 fn strip_matching_quotes(s: &str) -> &str {
     let s = s.trim();
     let mut chars = s.chars();
@@ -127,8 +164,6 @@ fn strip_matching_quotes(s: &str) -> &str {
     }
 }
 
-/// Read a bounded error body for diagnostics. Never fails: any read
-/// problem or an oversized body yields an empty string.
 async fn read_error_body(mut response: reqwest::Response) -> String {
     let mut body = Vec::new();
     while body.len() < MAX_ERROR_BODY_BYTES {
@@ -143,16 +178,11 @@ async fn read_error_body(mut response: reqwest::Response) -> String {
     String::from_utf8_lossy(&body).trim().to_string()
 }
 
-/// HTTP status codes that will never succeed on retry: all 4xx except
-/// 408 (Request Timeout) and 429 (Too Many Requests), which may be
-/// transient.
 fn is_permanent_status(status: reqwest::StatusCode) -> bool {
     let code = status.as_u16();
     status.is_client_error() && code != 408 && code != 429
 }
 
-/// Detect authentication failures: 401 always, 403 when the upstream
-/// body mentions the API key.
 fn is_missing_api_key(status: reqwest::StatusCode, body: &str) -> bool {
     if status.as_u16() == 401 {
         return true;
@@ -198,32 +228,19 @@ fn parse_completion(body: &[u8]) -> Result<String> {
 }
 
 impl OpenAiTranslator {
-    /// Create a new OpenAI translator with all options.
-    ///
-    /// # Panics
-    /// Panics if the API base URL is invalid (unsupported scheme or missing
-    /// host) or the HTTP client cannot be created (e.g., TLS backend
-    /// unavailable on the system). Use [`Self::try_new`] for a non-panicking
-    /// variant.
-    #[allow(clippy::expect_used)]
-    pub fn new(
-        api_base: &str,
-        api_key: Option<String>,
-        model: String,
-        retry_count: u32,
-        retry_delay_ms: u64,
-    ) -> Self {
-        Self::try_new(api_base, api_key, model, retry_count, retry_delay_ms)
-            .expect("Failed to create OpenAI translator (invalid api_base or HTTP client)")
+    /// Build a default pooled HTTP client configured with a 60-second request
+    /// timeout and redirects disabled so bearer tokens are never forwarded to
+    /// an unexpected host.
+    pub fn build_http_client() -> Result<Client> {
+        Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| {
+                Error::TranslationRequest(format!("failed to create HTTP client: {error}"))
+            })
     }
 
-    /// Create a new OpenAI translator, validating the API base URL before
-    /// building the HTTP client.
-    ///
-    /// # Errors
-    /// Returns [`Error::ConfigInvalid`] when `api_base` is not an
-    /// `http`/`https` URL with a host, and a translation error when the HTTP
-    /// client cannot be built.
     pub fn try_new(
         api_base: &str,
         api_key: Option<String>,
@@ -231,38 +248,59 @@ impl OpenAiTranslator {
         retry_count: u32,
         retry_delay_ms: u64,
     ) -> Result<Self> {
-        // Validate the base URL before building the client so misconfigured
-        // schemes (file://, ftp://, ...) or missing hosts fail fast.
-        let base_url = parse_api_base(api_base)?;
-
-        let client = Client::builder()
-            .timeout(Duration::from_secs(60))
-            // Never follow redirects: an API base that redirects is
-            // suspicious, and following one could silently send the API key
-            // to an unexpected host.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| {
-                Error::TranslationRequest(format!("failed to create HTTP client: {error}"))
-            })?;
-
-        Ok(Self {
+        let base = ValidatedApiBase::parse(api_base)?;
+        let client = Self::build_http_client()?;
+        Ok(Self::with_client(
             client,
-            api_base: base_url.to_string(),
+            base,
             api_key,
             model,
             retry_count,
             retry_delay_ms,
-        })
+        ))
     }
 
-    /// Create a new OpenAI translator with default retry settings.
-    ///
-    /// # Panics
-    /// Panics if the API base URL is invalid or the HTTP client cannot be
-    /// created.
-    pub fn with_defaults(api_base: &str, api_key: Option<String>, model: String) -> Self {
-        Self::new(
+    /// Construct a translator reusing a caller-owned pooled `reqwest::Client`.
+    pub fn with_client(
+        client: Client,
+        api_base: ValidatedApiBase,
+        api_key: Option<String>,
+        model: String,
+        retry_count: u32,
+        retry_delay_ms: u64,
+    ) -> Self {
+        Self {
+            client,
+            api_base,
+            api_key,
+            model,
+            retry_count: retry_count.min(MAX_RETRY_COUNT),
+            retry_delay_ms: retry_delay_ms.min(MAX_RETRY_DELAY_MS),
+        }
+    }
+
+    /// Validate `api_base` and construct a translator reusing `client`.
+    pub fn try_with_client(
+        client: Client,
+        api_base: &str,
+        api_key: Option<String>,
+        model: String,
+        retry_count: u32,
+        retry_delay_ms: u64,
+    ) -> Result<Self> {
+        let base = ValidatedApiBase::parse(api_base)?;
+        Ok(Self::with_client(
+            client,
+            base,
+            api_key,
+            model,
+            retry_count,
+            retry_delay_ms,
+        ))
+    }
+
+    pub fn with_defaults(api_base: &str, api_key: Option<String>, model: String) -> Result<Self> {
+        Self::try_new(
             api_base,
             api_key,
             model,
@@ -271,38 +309,20 @@ impl OpenAiTranslator {
         )
     }
 
-    fn normalized_endpoint(&self) -> String {
-        let trimmed = self.api_base.trim();
-        if let Ok(mut url) = reqwest::Url::parse(trimmed) {
-            let path = url.path().trim_end_matches('/').to_string();
-            url.set_path(if path.is_empty() { "/" } else { &path });
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
-            url.set_query(None);
-            url.set_fragment(None);
-            return url.as_str().trim_end_matches('/').to_string();
-        }
-
-        trimmed.trim_end_matches('/').to_string()
+    pub const fn api_base(&self) -> &ValidatedApiBase {
+        &self.api_base
     }
 
-    /// Build the chat completions endpoint URL from the API base using proper
-    /// path resolution (`Url::join`) instead of string concatenation. The
-    /// base path is kept intact, so `http://host/v1` maps to
-    /// `http://host/v1/chat/completions`.
-    fn chat_completions_url(&self) -> Result<reqwest::Url> {
-        let mut url = parse_api_base(&self.api_base)?;
-        // Ensure the base path ends with '/' so that joining a relative
-        // reference appends to it instead of replacing its last segment.
-        if !url.path().ends_with('/') {
-            let path = format!("{}/", url.path());
-            url.set_path(&path);
-        }
-        url.join("chat/completions")
-            .map_err(|_| Error::ConfigInvalid {
-                field: "api_base".to_string(),
-                reason: "cannot resolve chat completions endpoint".to_string(),
-            })
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub const fn retry_count(&self) -> u32 {
+        self.retry_count
+    }
+
+    pub const fn retry_delay_ms(&self) -> u64 {
+        self.retry_delay_ms
     }
 
     async fn read_body_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
@@ -337,7 +357,6 @@ impl OpenAiTranslator {
         Ok(body)
     }
 
-    /// Format an error-body snippet for inclusion in errors and logs.
     fn http_error_detail(body: &str) -> String {
         if body.is_empty() {
             String::new()
@@ -346,8 +365,7 @@ impl OpenAiTranslator {
         }
     }
 
-    /// Create translation prompt
-    fn create_prompt(text: &str, source: &Lang, target: &Lang) -> String {
+    pub fn create_prompt(text: &str, source: &Lang, target: &Lang) -> String {
         let source_hint = if source.as_str() == "auto" {
             String::new()
         } else {
@@ -367,9 +385,8 @@ impl OpenAiTranslator {
         )
     }
 
-    /// Make API request with retry logic
     async fn request_with_retry(&self, text: &str, source: &Lang, target: &Lang) -> Result<String> {
-        let url = self.chat_completions_url()?;
+        let url = self.api_base.chat_completions_url().clone();
         let prompt = Self::create_prompt(text, source, target);
         let request = ChatRequest {
             model: self.model.clone(),
@@ -380,14 +397,14 @@ impl OpenAiTranslator {
             temperature: Some(0.3),
             max_tokens: None,
         };
-        let attempts = self.retry_count.max(1);
-        let mut last_error = None;
+        let total_attempts = self.retry_count.saturating_add(1);
+        let mut last_error: Option<Error> = None;
 
-        for attempt in 0..attempts {
+        for attempt in 0..total_attempts {
             debug!(
                 "Translation request attempt {}/{} to {}",
                 attempt + 1,
-                attempts,
+                total_attempts,
                 url
             );
 
@@ -408,9 +425,6 @@ impl OpenAiTranslator {
                             Err(error) => last_error = Some(error),
                         }
                     } else if is_permanent_status(status) {
-                        // 4xx (except 408/429) will never succeed on retry:
-                        // fail immediately instead of sleeping through
-                        // pointless attempts.
                         let body = read_error_body(response).await;
                         let detail = Self::http_error_detail(&body);
                         if is_missing_api_key(status, &body) {
@@ -435,7 +449,7 @@ impl OpenAiTranslator {
                         warn!("Translation API rate limited the request{detail}");
                         last_error = Some(Error::TranslationRateLimited { retry_after });
 
-                        if attempt + 1 < attempts {
+                        if attempt + 1 < total_attempts {
                             let delay = retry_after
                                 .unwrap_or(DEFAULT_RATE_LIMIT_DELAY_SECONDS)
                                 .min(MAX_RETRY_AFTER_SECONDS);
@@ -443,9 +457,6 @@ impl OpenAiTranslator {
                         }
                         continue;
                     } else {
-                        // Retryable: 408 or any 5xx (redirects with the
-                        // none redirect policy also land here and fail after
-                        // retries are exhausted).
                         let body = read_error_body(response).await;
                         let detail = Self::http_error_detail(&body);
                         warn!("Translation API returned HTTP {status}{detail}");
@@ -455,7 +466,7 @@ impl OpenAiTranslator {
                     }
                 }
                 Err(error) => {
-                    warn!("Translation request failed: {}", error);
+                    warn!("Translation request failed: {error}");
                     last_error = Some(if error.is_timeout() {
                         Error::TranslationTimeout
                     } else {
@@ -466,13 +477,23 @@ impl OpenAiTranslator {
                 }
             }
 
-            if attempt + 1 < attempts {
+            if attempt + 1 < total_attempts {
                 tokio::time::sleep(Duration::from_millis(self.retry_delay_ms)).await;
             }
         }
 
-        error!("Translation failed after {} attempts", attempts);
-        Err(last_error.unwrap_or(Error::TranslationMaxRetriesExceeded))
+        error!("Translation failed after {total_attempts} attempts");
+        let final_error = last_error.unwrap_or_else(|| {
+            Error::TranslationRequest("translation API request failed".to_string())
+        });
+        if self.retry_count > 0 {
+            Err(Error::TranslationMaxRetriesExceeded {
+                attempts: total_attempts,
+                last_error: final_error.to_string(),
+            })
+        } else {
+            Err(final_error)
+        }
     }
 }
 
@@ -487,27 +508,40 @@ impl Translator for OpenAiTranslator {
     fn cache_identity(&self) -> TranslatorCacheIdentity {
         TranslatorCacheIdentity::new(
             "openai-compatible",
-            self.normalized_endpoint(),
+            self.api_base.normalized_endpoint(),
             self.model.clone(),
         )
     }
 
     async fn translate(&self, text: &str, source: &Lang, target: &Lang) -> Result<String> {
-        // Skip empty text
-        if text.trim().is_empty() {
-            return Ok(text.to_string());
+        let span = info_span!(
+            "llm_translate",
+            model = %self.model,
+            source = %source,
+            target = %target,
+            input_bytes = text.len(),
+            output_bytes = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+        );
+        async {
+            let started = Instant::now();
+            if text.trim().is_empty() {
+                return Ok(text.to_string());
+            }
+            if source.as_str() == target.as_str() && source.as_str() != "auto" {
+                return Ok(text.to_string());
+            }
+            let translated = self.request_with_retry(text, source, target).await?;
+            let current = tracing::Span::current();
+            current.record("output_bytes", translated.len());
+            current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+            Ok(translated)
         }
-
-        // Skip if source and target are the same
-        if source.as_str() == target.as_str() && source.as_str() != "auto" {
-            return Ok(text.to_string());
-        }
-
-        self.request_with_retry(text, source, target).await
+        .instrument(span)
+        .await
     }
 }
 
-/// Convert a language code to a human-readable prompt value when known.
 fn language_name(lang: &Lang) -> &str {
     match lang.as_str() {
         "en" => "English",
@@ -532,299 +566,5 @@ fn language_name(lang: &Lang) -> &str {
         "th" => "Thai",
         "vi" => "Vietnamese",
         _ => lang.as_str(),
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-    use reqwest::StatusCode;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use tokio::sync::oneshot;
-
-    #[test]
-    fn multiline_prompt_requests_exact_break_preservation_only_for_structured_input() {
-        let multiline = OpenAiTranslator::create_prompt(
-            "First verse\nSecond verse",
-            &Lang::new("en"),
-            &Lang::new("fr"),
-        );
-        assert!(multiline.contains("same number of lines in the same positions"));
-
-        let prose =
-            OpenAiTranslator::create_prompt("Ordinary prose", &Lang::new("en"), &Lang::new("fr"));
-        assert!(!prose.contains("same number of lines"));
-    }
-
-    #[test]
-    fn test_language_name() {
-        assert_eq!(language_name(&Lang::new("en")), "English");
-        assert_eq!(language_name(&Lang::new("zh-CN")), "Simplified Chinese");
-        assert_eq!(language_name(&Lang::new("unknown")), "unknown");
-        for (code, name) in [
-            ("el", "Greek"),
-            ("ru", "Russian"),
-            ("uk", "Ukrainian"),
-            ("bg", "Bulgarian"),
-            ("he", "Hebrew"),
-            ("fa", "Persian"),
-            ("ur", "Urdu"),
-        ] {
-            assert_eq!(language_name(&Lang::new(code)), name);
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Fix 1: permanent vs retryable status classification
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn status_classification_distinguishes_permanent_and_retryable() {
-        for code in [400, 401, 403, 404, 422, 499] {
-            assert!(
-                is_permanent_status(StatusCode::from_u16(code).unwrap()),
-                "{code} should be classified as permanent"
-            );
-        }
-        for code in [408, 429, 500, 502, 503, 504] {
-            assert!(
-                !is_permanent_status(StatusCode::from_u16(code).unwrap()),
-                "{code} should be classified as retryable"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn permanent_401_is_not_retried_and_reports_missing_api_key() {
-        let (addr, received) = stub_server(
-            401,
-            r#"{"error":{"message":"Incorrect API key provided"}}"#,
-            3,
-        )
-        .await;
-        let translator = OpenAiTranslator::new(
-            &format!("http://{addr}/v1"),
-            Some("bad-key".to_string()),
-            "test-model".to_string(),
-            3,
-            1,
-        );
-        let result = translator
-            .request_with_retry("hello", &Lang::new("en"), &Lang::new("fr"))
-            .await;
-        assert!(
-            matches!(&result, Err(Error::TranslationMissingApiKey)),
-            "401 must map to TranslationMissingApiKey, got {result:?}"
-        );
-        assert_eq!(
-            received.await.unwrap(),
-            1,
-            "permanent errors must not be retried"
-        );
-    }
-
-    #[tokio::test]
-    async fn retryable_500_is_retried_and_final_error_contains_body() {
-        let (addr, received) =
-            stub_server(500, r#"{"error":{"message":"upstream exploded"}}"#, 3).await;
-        let translator = OpenAiTranslator::new(
-            &format!("http://{addr}/v1"),
-            None,
-            "test-model".to_string(),
-            3,
-            1,
-        );
-        let result = translator
-            .request_with_retry("hello", &Lang::new("en"), &Lang::new("fr"))
-            .await;
-        assert_eq!(received.await.unwrap(), 3, "5xx should be retried");
-        let err = result.unwrap_err();
-        match err {
-            Error::TranslationRequest(message) => {
-                assert!(message.contains("HTTP 500"), "message: {message}");
-                assert!(
-                    message.contains("upstream exploded"),
-                    "error body must be propagated, message: {message}"
-                );
-            }
-            other => panic!("expected TranslationRequest, got {other:?}"),
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Fix 2: error body propagation and missing-api-key detection
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn missing_api_key_detection_uses_status_and_body() {
-        assert!(is_missing_api_key(StatusCode::UNAUTHORIZED, ""));
-        assert!(is_missing_api_key(
-            StatusCode::FORBIDDEN,
-            r#"{"error":"Invalid API key provided"}"#
-        ));
-        assert!(!is_missing_api_key(
-            StatusCode::FORBIDDEN,
-            "insufficient permissions"
-        ));
-        assert!(!is_missing_api_key(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Invalid API key provided"
-        ));
-    }
-
-    // ------------------------------------------------------------------
-    // Fix 3: API base validation and endpoint URL building
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn api_base_validation_rejects_unsupported_schemes_and_missing_host() {
-        for bad in [
-            "file:///etc/passwd",
-            "ftp://example.com/v1",
-            "data:text/plain,hello",
-            "http:///v1",
-        ] {
-            let Err(err) = OpenAiTranslator::try_new(bad, None, "m".to_string(), 3, 1000) else {
-                panic!("api base {bad:?} should have been rejected")
-            };
-            assert!(
-                matches!(&err, Error::ConfigInvalid { field, .. } if field == "api_base"),
-                "{bad:?}: unexpected error {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn api_base_validation_accepts_http_and_https() {
-        for base in ["http://localhost:8080/v1", "https://api.openai.com/v1/"] {
-            let translator = OpenAiTranslator::try_new(base, None, "m".to_string(), 3, 1000)
-                .unwrap_or_else(|err| panic!("{base:?} should be accepted: {err}"));
-            assert_eq!(translator.api_base, base);
-        }
-    }
-
-    #[test]
-    fn chat_completions_url_appends_to_base_path() {
-        let with_path =
-            OpenAiTranslator::new("http://localhost:8080/v1", None, "m".to_string(), 3, 1000);
-        assert_eq!(
-            with_path.chat_completions_url().unwrap().as_str(),
-            "http://localhost:8080/v1/chat/completions"
-        );
-
-        let trailing_slash =
-            OpenAiTranslator::new("http://localhost:8080/v1/", None, "m".to_string(), 3, 1000);
-        assert_eq!(
-            trailing_slash.chat_completions_url().unwrap().as_str(),
-            "http://localhost:8080/v1/chat/completions"
-        );
-
-        let bare_host =
-            OpenAiTranslator::new("http://localhost:8080", None, "m".to_string(), 3, 1000);
-        assert_eq!(
-            bare_host.chat_completions_url().unwrap().as_str(),
-            "http://localhost:8080/chat/completions"
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // Fix 4: quote stripping
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn parse_completion_strips_only_matching_outer_quote_pair() {
-        let completion = |content: &str| {
-            serde_json::json!({
-                "choices": [{
-                    "message": { "content": content },
-                    "finish_reason": "stop"
-                }]
-            })
-        };
-
-        // Nested quotes: only the outermost matching pair is stripped and
-        // interior quotes survive.
-        let body = serde_json::to_vec(&completion("\"He said \"hi\"\"")).unwrap();
-        assert_eq!(parse_completion(&body).unwrap(), "He said \"hi\"");
-
-        // A legitimately quote-free translation is untouched.
-        let body = serde_json::to_vec(&completion("Bonjour le monde")).unwrap();
-        assert_eq!(parse_completion(&body).unwrap(), "Bonjour le monde");
-
-        // Unmatched quote characters are preserved, not stripped.
-        let body = serde_json::to_vec(&completion("\"unmatched")).unwrap();
-        assert_eq!(parse_completion(&body).unwrap(), "\"unmatched");
-
-        // Interior quotes without an outer pair are preserved.
-        let body = serde_json::to_vec(&completion("He said \"hi\"")).unwrap();
-        assert_eq!(parse_completion(&body).unwrap(), "He said \"hi\"");
-
-        // Single-quote pairs are stripped like double quotes.
-        let body = serde_json::to_vec(&completion("'hello'")).unwrap();
-        assert_eq!(parse_completion(&body).unwrap(), "hello");
-    }
-
-    #[test]
-    fn strip_matching_quotes_keeps_whitespace_trimming_behavior() {
-        assert_eq!(strip_matching_quotes("  \" hi \"  "), "hi");
-        assert_eq!(strip_matching_quotes("a"), "a");
-        assert_eq!(strip_matching_quotes(""), "");
-        assert_eq!(strip_matching_quotes("\"\""), "");
-    }
-
-    // ------------------------------------------------------------------
-    // Stub HTTP server for retry-loop tests
-    // ------------------------------------------------------------------
-
-    /// Serve `expected_connections` responses with the given status and body
-    /// on an ephemeral local port, then report how many requests actually
-    /// arrived. Accepting stops after 2s without a connection so a regression
-    /// that sends fewer requests than expected fails the assertion instead of
-    /// hanging the test.
-    async fn stub_server(
-        status: u16,
-        body: &'static str,
-        expected_connections: usize,
-    ) -> (std::net::SocketAddr, oneshot::Receiver<usize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let reason = match status {
-                401 => "Unauthorized",
-                500 => "Internal Server Error",
-                _ => "Error",
-            };
-            let mut received = 0;
-            while received < expected_connections {
-                let accepted =
-                    tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
-                let Ok(Ok((mut socket, _))) = accepted else {
-                    break;
-                };
-                received += 1;
-                let mut buf = [0u8; 4096];
-                let mut read = 0;
-                while read < buf.len() {
-                    let n = socket.read(&mut buf[read..]).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    read += n;
-                    if buf[..read].windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-            }
-            let _ = tx.send(received);
-        });
-        (addr, rx)
     }
 }

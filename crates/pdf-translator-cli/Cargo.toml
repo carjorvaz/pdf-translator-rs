@@ -14,7 +14,7 @@ name = "pdf-translate"
 path = "src/main.rs"
 
 [dependencies]
-pdf-translator-core = { path = "../pdf-translator-core" }
+pdf-translator-core = { path = "../pdf-translator-core", default-features = false }
 
 # Async runtime
 tokio = { workspace = true }

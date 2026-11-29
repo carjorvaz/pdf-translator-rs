@@ -3,6 +3,6 @@
     <input type="checkbox"
            hx-post="/api/auto-translate/{{ session_id }}"
            hx-swap="none"
-           {% if auto_translate %}checked{% endif %}>
+           {% if self.auto_translate.is_enabled() %}checked{% endif %}>
     <span>Auto-translate</span>
 </label>

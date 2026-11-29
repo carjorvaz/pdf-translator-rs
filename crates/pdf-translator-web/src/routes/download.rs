@@ -1,4 +1,7 @@
-//! Download routes - PDF download handling.
+//! Combined translated PDF download route.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use axum::{
     body::Body,
@@ -6,13 +9,15 @@ use axum::{
     http::{StatusCode, header},
     response::Response,
 };
-use std::sync::Arc;
+use futures::stream::{self, StreamExt, TryStreamExt};
+use tracing::{Instrument, error};
 
 use crate::helpers::{OptionExt, ResultExt, RouteResult};
 use crate::state::AppState;
 
 const PAGE_READ_ERROR: &str = "Failed to read translated page";
 const PDF_COMBINE_ERROR: &str = "Failed to combine translated PDF";
+const MAX_CONCURRENT_DOWNLOAD_READS: usize = 8;
 
 fn public_internal_error(message: &'static str) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, message.to_string())
@@ -70,7 +75,7 @@ fn encode_rfc5987(filename: &str) -> String {
     encoded
 }
 
-fn content_disposition(filename: &str) -> String {
+pub fn content_disposition(filename: &str) -> String {
     let sanitized = sanitize_filename(filename);
     let download_name = format!("translated_{sanitized}");
     let fallback = ascii_filename_fallback(&download_name);
@@ -78,109 +83,112 @@ fn content_disposition(filename: &str) -> String {
     format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
-/// Download translated PDF as combined document.
 pub async fn download_pdf(
     State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
 ) -> RouteResult<Response> {
-    let session_ref = state
-        .get_session(&session_id)
-        .await
-        .or_not_found("Session not found")?;
+    let span = tracing::info_span!("download_pdf", %session_id);
+    async move {
+        let session = state
+            .get_session(&session_id)
+            .or_not_found("Session not found")?;
 
-    // Snapshot immutable, versioned pages, the source page count, and the
-    // display name while holding the session lock. The Arc handles keep every
-    // backing file alive through all reads and PDF processing after releasing
-    // the lock.
-    let (page_snapshots, page_count, filename) = session_ref
-        .with_session(|session| {
-            (
-                session.page_store.all_page_snapshots(),
-                session.document.page_count(),
-                session.original_filename.clone(),
-            )
+        let snapshot = session
+            .download_snapshot()
+            .await
+            .or_not_found("Session not found")?;
+        let page_snapshots = snapshot.page_snapshots;
+        let page_count = snapshot.page_count;
+
+        if page_snapshots.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "No pages translated yet".to_string(),
+            ));
+        }
+
+        let available: BTreeSet<usize> = page_snapshots
+            .iter()
+            .map(|page_snapshot| page_snapshot.page().as_usize())
+            .collect();
+        let missing: Vec<usize> = (0..page_count)
+            .filter(|page| !available.contains(page))
+            .collect();
+        if !missing.is_empty() {
+            let missing_list = missing
+                .iter()
+                .map(|page| (page + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Translation incomplete: page(s) {missing_list} of {page_count} \
+                     are not translated yet. Finish translating before downloading."
+                ),
+            ));
+        }
+
+        let page_fs = Arc::clone(state.page_fs());
+        let read_targets: Vec<(usize, std::path::PathBuf)> = page_snapshots
+            .iter()
+            .enumerate()
+            .map(|(index, stored)| (index, stored.path().to_path_buf()))
+            .collect();
+        let mut indexed_pages: Vec<(usize, Vec<u8>)> = stream::iter(read_targets)
+            .map(|(index, path)| {
+                let page_fs = Arc::clone(&page_fs);
+                let session_id = session_id.clone();
+                async move {
+                    let data = page_fs.read_file(path).await.map_err(|read_error| {
+                        error!(
+                            session_id = %session_id,
+                            page_index = index,
+                            "Failed to read translated page for download: {read_error}"
+                        );
+                        public_internal_error(PAGE_READ_ERROR)
+                    })?;
+                    Ok::<_, (StatusCode, String)>((index, data))
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_DOWNLOAD_READS)
+            .try_collect()
+            .await?;
+
+        indexed_pages.sort_unstable_by_key(|(index, _)| *index);
+        let pages: Vec<Vec<u8>> = indexed_pages.into_iter().map(|(_, data)| data).collect();
+
+        let combine_session_id = session_id.clone();
+        let combined = tokio::task::spawn_blocking(move || {
+            let result = pdf_translator_core::pdf::overlay::combine_pdfs(&pages);
+            drop(page_snapshots);
+            result
         })
         .await
-        .or_not_found("Session not found")?;
+        .map_err(|join_error| {
+            error!(
+                session_id = %combine_session_id,
+                "PDF combine worker failed: {join_error}"
+            );
+            public_internal_error(PDF_COMBINE_ERROR)
+        })?
+        .map_err(|combine_error| {
+            error!(
+                session_id = %combine_session_id,
+                "Failed to combine translated PDF: {combine_error}"
+            );
+            public_internal_error(PDF_COMBINE_ERROR)
+        })?;
 
-    if page_snapshots.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "No pages translated yet".to_string(),
-        ));
+        let disposition = content_disposition(&snapshot.original_filename);
+
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/pdf")
+            .header(header::CONTENT_DISPOSITION, disposition)
+            .body(Body::from(combined))
+            .or_internal_error()
     }
-
-    // Only pages with a published translation appear in the snapshots, so a
-    // partially translated session would otherwise produce a combined PDF that
-    // silently drops and misnumbers the missing pages. Refuse to serve it.
-    let available: Vec<usize> = page_snapshots
-        .iter()
-        .map(|page_snapshot| page_snapshot.page())
-        .collect();
-    let missing: Vec<usize> = (0..page_count)
-        .filter(|page| !available.contains(page))
-        .collect();
-    if !missing.is_empty() {
-        let missing_list = missing
-            .iter()
-            .map(|page| (page + 1).to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err((
-            StatusCode::CONFLICT,
-            format!(
-                "Translation incomplete: page(s) {missing_list} of {page_count} \
-                 are not translated yet. Finish translating before downloading."
-            ),
-        ));
-    }
-
-    let mut pages = Vec::with_capacity(page_snapshots.len());
-    for snapshot in &page_snapshots {
-        let data = tokio::fs::read(snapshot.path())
-            .await
-            .map_err(|_| public_internal_error(PAGE_READ_ERROR))?;
-        pages.push(data);
-    }
-
-    let combined = tokio::task::spawn_blocking(move || {
-        let result = pdf_translator_core::pdf::overlay::combine_pdfs(&pages).map_err(|_| ());
-        drop(page_snapshots);
-        result
-    })
+    .instrument(span)
     .await
-    .map_err(|_| public_internal_error(PDF_COMBINE_ERROR))?
-    .map_err(|()| public_internal_error(PDF_COMBINE_ERROR))?;
-
-    let content_disposition = content_disposition(&filename);
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/pdf")
-        .header(header::CONTENT_DISPOSITION, content_disposition)
-        .body(Body::from(combined))
-        .or_internal_error()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::content_disposition;
-
-    #[test]
-    fn content_disposition_has_ascii_fallback_and_utf8_filename() {
-        assert_eq!(
-            content_disposition("résumé 2026.pdf"),
-            "attachment; filename=\"translated_r_sum__2026.pdf\"; \
-             filename*=UTF-8''translated_r%C3%A9sum%C3%A9%202026.pdf"
-        );
-    }
-
-    #[test]
-    fn content_disposition_encodes_header_delimiters_and_replaces_controls() {
-        assert_eq!(
-            content_disposition("evil\";\r\nfilename=owned/文.pdf"),
-            "attachment; filename=\"translated_evil____filename_owned__.pdf\"; \
-             filename*=UTF-8''translated_evil%22%3B__filename%3Downed_%E6%96%87.pdf"
-        );
-    }
 }

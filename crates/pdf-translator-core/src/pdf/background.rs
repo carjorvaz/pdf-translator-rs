@@ -1,6 +1,10 @@
-use mupdf::{Colorspace, Document as MuDocument, Matrix};
+use std::time::Instant;
 
-use super::text::BoundingBox;
+use mupdf::{Colorspace, Document as MuDocument, Matrix};
+use tracing::info_span;
+
+use super::geometry::ValidRect;
+use super::page_index::PageIndex;
 use crate::error::{Error, Result};
 
 const SAMPLE_RING_POINTS: f32 = 3.0;
@@ -13,11 +17,11 @@ const MAX_P90_DEVIATION: u8 = 12;
 const MIN_INLIER_PERCENT: usize = 75;
 const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 
-/// One opaque raster of the visible page used by every cover on that page.
+/// One opaque raster of the visible page used to pick cover fill colors.
 ///
-/// Covers sample only a narrow perimeter outside the source text bbox. A solid
-/// color is accepted only when that perimeter has a dominant low-variance
-/// cluster; illustrated or otherwise ambiguous backgrounds fall back to white.
+/// Covers sample a narrow perimeter ring outside the source text rect and
+/// accept a solid color only when that ring has a dominant low-variance
+/// cluster; high-variance illustrations fall back to white.
 pub(super) struct PageBackground {
     width: u32,
     height: u32,
@@ -28,17 +32,24 @@ pub(super) struct PageBackground {
 }
 
 impl PageBackground {
-    pub fn render(pdf_bytes: &[u8], page_num: usize) -> Result<Self> {
+    pub fn render(pdf_bytes: &[u8], page_index: PageIndex) -> Result<Self> {
+        let page_num = page_index.as_usize();
+        let span = info_span!(
+            "bg_sample",
+            page = page_num,
+            width = tracing::field::Empty,
+            height = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+        );
+        let _guard = span.enter();
+        let started = Instant::now();
+
         let document = MuDocument::from_bytes(pdf_bytes, "").map_err(|error| Error::PdfRender {
             page: page_num,
             reason: format!("Failed to open page for background sampling: {error}"),
         })?;
-        let page_index = i32::try_from(page_num).map_err(|_| Error::PdfRender {
-            page: page_num,
-            reason: "Page index exceeds MuPDF range".to_string(),
-        })?;
         let page = document
-            .load_page(page_index)
+            .load_page(page_index.into())
             .map_err(|error| Error::PdfRender {
                 page: page_num,
                 reason: format!("Failed to load page for background sampling: {error}"),
@@ -91,6 +102,9 @@ impl PageBackground {
                 });
             }
         }
+        span.record("width", width);
+        span.record("height", height);
+        span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
         Ok(Self {
             width,
             height,
@@ -105,18 +119,15 @@ impl PageBackground {
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap,
         clippy::cast_sign_loss
-    )] // Coordinates are range-checked against the actual raster before indexing.
-    pub fn cover_rgb(&self, bbox: &BoundingBox) -> [f32; 3] {
-        let left = ((bbox.x0 - self.page_x0) * self.scale).floor() as i32;
-        let top = ((bbox.y0 - self.page_y0) * self.scale).floor() as i32;
-        let right = ((bbox.x1 - self.page_x0) * self.scale).ceil() as i32;
-        let bottom = ((bbox.y1 - self.page_y0) * self.scale).ceil() as i32;
+    )] // Coordinates are clamped to the raster bounds before indexing.
+    pub fn cover_rgb(&self, bbox: ValidRect) -> [f32; 3] {
+        let left = ((bbox.x0() - self.page_x0) * self.scale).floor() as i32;
+        let top = ((bbox.y0() - self.page_y0) * self.scale).floor() as i32;
+        let right = ((bbox.x1() - self.page_x0) * self.scale).ceil() as i32;
+        let bottom = ((bbox.y1() - self.page_y0) * self.scale).ceil() as i32;
         let ring = (SAMPLE_RING_POINTS * self.scale).ceil().max(1.0) as i32;
-        // Scaled coordinates are saturating-cast to i32, but the ring-loop
-        // bounds could still overflow (wrapping negative) or span billions of
-        // pixels for extreme bbox values. Clamp them to the raster with
-        // saturating arithmetic; every pixel outside the raster is skipped
-        // anyway, so clamping changes no samples.
+        // Clamp ring bounds with saturating arithmetic so extreme bboxes cannot
+        // wrap negative or iterate outside the raster.
         let y_start = top.saturating_sub(ring).max(0);
         let y_end = bottom.saturating_add(ring).min(self.height as i32);
         let x_start = left.saturating_sub(ring).max(0);
@@ -134,18 +145,6 @@ impl PageBackground {
             }
         }
         confident_color(&samples).unwrap_or(WHITE)
-    }
-
-    #[cfg(test)]
-    const fn from_rgb(width: u32, height: u32, rgb: Vec<u8>) -> Self {
-        Self {
-            width,
-            height,
-            rgb,
-            page_x0: 0.0,
-            page_y0: 0.0,
-            scale: 1.0,
-        }
     }
 }
 
@@ -210,81 +209,4 @@ fn color_distance(left: [u8; 3], right: [u8; 3]) -> u8 {
         .map(|(left, right)| left.abs_diff(right))
         .max()
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::float_cmp,
-    clippy::unwrap_used
-)]
-mod tests {
-    use super::*;
-
-    fn solid(width: u32, height: u32, color: [u8; 3]) -> PageBackground {
-        let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-        for _ in 0..width * height {
-            rgb.extend_from_slice(&color);
-        }
-        PageBackground::from_rgb(width, height, rgb)
-    }
-
-    #[test]
-    fn accepts_uniform_color_and_ignores_sparse_dark_text() {
-        let mut page = solid(30, 30, [244, 238, 215]);
-        for x in 5..9 {
-            let index = (9 * page.width as usize + x) * 3;
-            page.rgb[index..index + 3].copy_from_slice(&[20, 20, 20]);
-        }
-        assert_eq!(
-            page.cover_rgb(&BoundingBox::new(8.0, 10.0, 22.0, 20.0)),
-            [244.0 / 255.0, 238.0 / 255.0, 215.0 / 255.0]
-        );
-    }
-
-    #[test]
-    fn illustrated_perimeter_falls_back_to_white() {
-        let mut page = solid(30, 30, [240, 240, 240]);
-        for y in 0..30 {
-            for x in 0..30 {
-                let index = (y * page.width as usize + x) * 3;
-                page.rgb[index..index + 3].copy_from_slice(if (x + y) % 2 == 0 {
-                    &[20, 120, 220]
-                } else {
-                    &[220, 80, 30]
-                });
-            }
-        }
-        assert_eq!(
-            page.cover_rgb(&BoundingBox::new(8.0, 8.0, 22.0, 22.0)),
-            WHITE
-        );
-    }
-
-    #[test]
-    fn large_page_scale_is_capped_and_maps_bbox_samples() {
-        let scale = raster_scale(100_000.0, 50_000.0).unwrap();
-        let scaled_width = (100_000.0 * scale).ceil() as u64;
-        let scaled_height = (50_000.0 * scale).ceil() as u64;
-        assert!(scaled_width <= MAX_BACKGROUND_DIMENSION as u64);
-        assert!(scaled_height <= MAX_BACKGROUND_DIMENSION as u64);
-        assert!(scaled_width * scaled_height <= MAX_BACKGROUND_PIXELS);
-
-        let mut page = solid(100, 50, [255, 255, 255]);
-        page.page_x0 = 1_000.0;
-        page.page_y0 = 2_000.0;
-        page.scale = 0.01;
-        let color = [180, 210, 230];
-        for y in 9..=20 {
-            for x in 19..=40 {
-                if x == 19 || x == 40 || y == 9 || y == 20 {
-                    let index = (y * page.width as usize + x) * 3;
-                    page.rgb[index..index + 3].copy_from_slice(&color);
-                }
-            }
-        }
-        let sampled = page.cover_rgb(&BoundingBox::new(3_000.0, 3_000.0, 5_000.0, 4_000.0));
-        assert_eq!(sampled, [180.0 / 255.0, 210.0 / 255.0, 230.0 / 255.0]);
-    }
 }

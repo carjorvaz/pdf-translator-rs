@@ -16,45 +16,34 @@ path = "src/main.rs"
 [dependencies]
 pdf-translator-core = { path = "../pdf-translator-core" }
 
-# Async runtime
 tokio = { workspace = true }
-
-# Web framework
 axum = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
-
-# Templates
 askama = { workspace = true }
 askama_web = { workspace = true }
-
-# Serialization
 serde = { workspace = true }
-
-# Environment
 dotenvy = { workspace = true }
-
-# Error handling
 anyhow = { workspace = true }
 thiserror = { workspace = true }
-
-# Logging
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-
-# Misc
 uuid = { workspace = true }
 tempfile = { workspace = true }
-
-# Multipart uploads
+reqwest = { workspace = true }
+moka = { workspace = true }
+mupdf = { workspace = true }
+image = { workspace = true }
+webp = { workspace = true }
 axum-extra = { version = "0.10", features = ["multipart"] }
-
-# SSE streaming
 async-stream = "0.3"
-futures = "0.3"
-
-# CLI
+futures = { workspace = true }
 clap = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+lopdf = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

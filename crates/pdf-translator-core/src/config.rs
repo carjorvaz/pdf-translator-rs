@@ -1,7 +1,20 @@
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 
-/// Language codes following ISO 639-1 with regional variants
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+
+/// Maximum retry attempts allowed by configuration.
+pub const MAX_RETRY_COUNT: u32 = 10;
+/// Maximum delay between retries in milliseconds.
+pub const MAX_RETRY_DELAY_MS: u64 = 60_000;
+/// Minimum in-memory cache capacity in MiB.
+pub const MIN_MEMORY_MAX_MB: u64 = 16;
+/// Maximum in-memory cache capacity in MiB.
+pub const MAX_MEMORY_MAX_MB: u64 = 65_536;
+
+/// ISO 639-1 language code (optionally with a regional tag such as `zh-CN`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Lang(pub String);
@@ -16,13 +29,12 @@ impl Lang {
     }
 }
 
-// Serde default functions for common languages
 fn default_source_lang() -> Lang {
-    Lang::new("fr")
+    Lang::new(DEFAULT_SOURCE_LANG)
 }
 
 fn default_target_lang() -> Lang {
-    Lang::new("en")
+    Lang::new(DEFAULT_TARGET_LANG)
 }
 
 impl std::fmt::Display for Lang {
@@ -31,8 +43,151 @@ impl std::fmt::Display for Lang {
     }
 }
 
-/// Text color for translation overlay
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+const fn clamp_channel(value: f32) -> f32 {
+    if value.is_nan() || value <= 0.0 {
+        0.0
+    } else if value >= 1.0 {
+        1.0
+    } else {
+        value
+    }
+}
+
+/// Validated sRGB color whose channels are finite and clamped to `[0.0, 1.0]`.
+///
+/// Equality and hashing compare quantized 8-bit RGB channels so colors can be
+/// matched cleanly without fragile floating-point comparisons, while preserving
+/// exact clamped `f32` channels for PDF operator output.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct NormalizedRgb {
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+impl NormalizedRgb {
+    pub const DARK_RED: Self = Self::clamped(0.8, 0.0, 0.0);
+    pub const BLACK: Self = Self::clamped(0.0, 0.0, 0.0);
+    pub const BLUE: Self = Self::clamped(0.0, 0.0, 0.8);
+    pub const DARK_GREEN: Self = Self::clamped(0.0, 0.5, 0.0);
+    pub const PURPLE: Self = Self::clamped(0.5, 0.0, 0.5);
+
+    pub const fn clamped(r: f32, g: f32, b: f32) -> Self {
+        Self {
+            r: clamp_channel(r),
+            g: clamp_channel(g),
+            b: clamp_channel(b),
+        }
+    }
+
+    pub fn try_new(r: f32, g: f32, b: f32) -> Result<Self> {
+        for (channel, value) in [("r", r), ("g", g), ("b", b)] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(Error::ConfigInvalid {
+                    field: format!("text_color.{channel}"),
+                    reason: format!(
+                        "color channel must be finite and within 0.0..=1.0, got {value}"
+                    ),
+                });
+            }
+        }
+        Ok(Self::clamped(r, g, b))
+    }
+
+    pub fn from_rgb_bytes(r: u8, g: u8, b: u8) -> Self {
+        Self::clamped(
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+        )
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_lowercase().as_str() {
+            "darkred" | "dark_red" | "dark-red" => Some(Self::DARK_RED),
+            "black" => Some(Self::BLACK),
+            "blue" => Some(Self::BLUE),
+            "darkgreen" | "dark_green" | "dark-green" => Some(Self::DARK_GREEN),
+            "purple" => Some(Self::PURPLE),
+            _ => None,
+        }
+    }
+
+    pub fn preset_name(self) -> Option<&'static str> {
+        match self {
+            c if c == Self::BLACK => Some("black"),
+            c if c == Self::BLUE => Some("blue"),
+            c if c == Self::DARK_GREEN => Some("darkgreen"),
+            c if c == Self::PURPLE => Some("purple"),
+            c if c == Self::DARK_RED => Some("darkred"),
+            _ => None,
+        }
+    }
+
+    pub const fn r(self) -> f32 {
+        self.r
+    }
+
+    pub const fn g(self) -> f32 {
+        self.g
+    }
+
+    pub const fn b(self) -> f32 {
+        self.b
+    }
+
+    pub const fn as_f32_triple(self) -> [f32; 3] {
+        [self.r, self.g, self.b]
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn to_rgb_bytes(self) -> (u8, u8, u8) {
+        (
+            (self.r * 255.0).round() as u8,
+            (self.g * 255.0).round() as u8,
+            (self.b * 255.0).round() as u8,
+        )
+    }
+}
+
+impl Default for NormalizedRgb {
+    fn default() -> Self {
+        Self::DARK_RED
+    }
+}
+
+impl PartialEq for NormalizedRgb {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_rgb_bytes() == other.to_rgb_bytes()
+    }
+}
+
+impl Eq for NormalizedRgb {}
+
+impl Hash for NormalizedRgb {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.to_rgb_bytes().hash(state);
+    }
+}
+
+impl<'de> Deserialize<'de> for NormalizedRgb {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawRgb {
+            r: f32,
+            g: f32,
+            b: f32,
+        }
+        let raw = RawRgb::deserialize(deserializer)?;
+        Ok(Self::clamped(raw.r, raw.g, raw.b))
+    }
+}
+
+/// Text color for translation overlays (channels clamped to `[0.0, 1.0]`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct TextColor {
     pub r: f32,
     pub g: f32,
@@ -41,7 +196,11 @@ pub struct TextColor {
 
 impl TextColor {
     pub const fn new(r: f32, g: f32, b: f32) -> Self {
-        Self { r, g, b }
+        Self {
+            r: clamp_channel(r),
+            g: clamp_channel(g),
+            b: clamp_channel(b),
+        }
     }
 
     pub const fn dark_red() -> Self {
@@ -65,25 +224,19 @@ impl TextColor {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.to_lowercase().as_str() {
-            "darkred" | "dark_red" | "dark-red" => Some(Self::dark_red()),
-            "black" => Some(Self::black()),
-            "blue" => Some(Self::blue()),
-            "darkgreen" | "dark_green" | "dark-green" => Some(Self::dark_green()),
-            "purple" => Some(Self::purple()),
-            _ => None,
-        }
+        NormalizedRgb::from_name(name).map(Self::from)
     }
 
-    /// Convert to RGB bytes (0-255)
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    pub fn to_rgb_bytes(&self) -> (u8, u8, u8) {
-        // Values are clamped to 0.0-1.0 range, so conversion is safe
-        (
-            (self.r.clamp(0.0, 1.0) * 255.0) as u8,
-            (self.g.clamp(0.0, 1.0) * 255.0) as u8,
-            (self.b.clamp(0.0, 1.0) * 255.0) as u8,
-        )
+    pub const fn normalized(self) -> NormalizedRgb {
+        NormalizedRgb::clamped(self.r, self.g, self.b)
+    }
+
+    pub fn preset_name(self) -> Option<&'static str> {
+        self.normalized().preset_name()
+    }
+
+    pub fn to_rgb_bytes(self) -> (u8, u8, u8) {
+        self.normalized().to_rgb_bytes()
     }
 }
 
@@ -93,10 +246,36 @@ impl Default for TextColor {
     }
 }
 
+impl From<NormalizedRgb> for TextColor {
+    fn from(color: NormalizedRgb) -> Self {
+        Self {
+            r: color.r(),
+            g: color.g(),
+            b: color.b(),
+        }
+    }
+}
+
+impl From<TextColor> for NormalizedRgb {
+    fn from(color: TextColor) -> Self {
+        color.normalized()
+    }
+}
+
+impl<'de> Deserialize<'de> for TextColor {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let normalized = NormalizedRgb::deserialize(deserializer)?;
+        Ok(Self::from(normalized))
+    }
+}
+
 /// Non-secret identity of a translator backend for cache partitioning.
 ///
-/// Authentication material is deliberately excluded. Backends must include
-/// every non-secret setting that can change translation output.
+/// Authentication material is excluded; backends must include every non-secret
+/// setting that can change translation output.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TranslatorCacheIdentity {
     backend: String,
@@ -130,25 +309,19 @@ impl TranslatorCacheIdentity {
     }
 }
 
-/// Translator backend configuration for OpenAI-compatible APIs.
-///
-/// Supports llama.cpp, Ollama, DeepSeek, OpenAI, and any other OpenAI-compatible API.
+/// OpenAI-compatible translator backend configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranslatorConfig {
     pub api_base: String,
     pub api_key: Option<String>,
     pub model: String,
-    /// Number of retries for failed translation requests.
-    ///
-    /// Clamped to `0..=10` at load time; the default is 3.
+    /// Number of retries after an initial failed attempt, clamped to `0..=10`.
     #[serde(
         default = "default_retry_count",
         deserialize_with = "deserialize_retry_count"
     )]
     pub retry_count: u32,
-    /// Delay between retries in milliseconds.
-    ///
-    /// Clamped to `0..=60_000` at load time; the default is 1000.
+    /// Delay between retries in milliseconds, clamped to `0..=60_000`.
     #[serde(
         default = "default_retry_delay_ms",
         deserialize_with = "deserialize_retry_delay_ms"
@@ -156,10 +329,12 @@ pub struct TranslatorConfig {
     pub retry_delay_ms: u64,
 }
 
-/// Upper bound for `retry_count`; larger values are clamped at load time.
-const MAX_RETRY_COUNT: u32 = 10;
-/// Upper bound for `retry_delay_ms`; larger values are clamped at load time.
-const MAX_RETRY_DELAY_MS: u64 = 60_000;
+impl TranslatorConfig {
+    pub fn normalize(&mut self) {
+        self.retry_count = self.retry_count.min(MAX_RETRY_COUNT);
+        self.retry_delay_ms = self.retry_delay_ms.min(MAX_RETRY_DELAY_MS);
+    }
+}
 
 const fn default_retry_count() -> u32 {
     3
@@ -169,30 +344,20 @@ const fn default_retry_delay_ms() -> u64 {
     1000
 }
 
-/// Deserialize `retry_count` with load-time clamping: negative values clamp to 0
-/// and values above [`MAX_RETRY_COUNT`] clamp to it.
-fn deserialize_retry_count<'de, D>(deserializer: D) -> Result<u32, D::Error>
+fn deserialize_retry_count<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = i64::deserialize(deserializer)?;
-    // Clamp in the source type first (negative -> 0, oversized -> MAX): the
-    // clamped value is guaranteed to fit u32, so the conversion below cannot
-    // lose sign or truncate.
     let clamped = value.clamp(0, i64::from(MAX_RETRY_COUNT));
     Ok(u32::try_from(clamped).unwrap_or(MAX_RETRY_COUNT))
 }
 
-/// Deserialize `retry_delay_ms` with load-time clamping: negative values clamp
-/// to 0 and values above [`MAX_RETRY_DELAY_MS`] clamp to it.
-fn deserialize_retry_delay_ms<'de, D>(deserializer: D) -> Result<u64, D::Error>
+fn deserialize_retry_delay_ms<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = i64::deserialize(deserializer)?;
-    // Clamp in the source type first (negative -> 0, oversized -> MAX): the
-    // clamped value is guaranteed to fit u64, so the conversion below cannot
-    // lose sign or truncate.
     let clamped = value.clamp(0, i64::try_from(MAX_RETRY_DELAY_MS).unwrap_or(i64::MAX));
     Ok(u64::try_from(clamped).unwrap_or(MAX_RETRY_DELAY_MS))
 }
@@ -209,49 +374,59 @@ impl Default for TranslatorConfig {
     }
 }
 
-/// Cache configuration
+/// Cache configuration for in-memory and on-disk layers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheConfig {
-    /// Enable memory cache
     #[serde(default = "default_true")]
     pub memory_enabled: bool,
 
-    /// Maximum memory cache size in megabytes.
-    ///
-    /// Clamped to `16..=65_536` at load time; the default is 512.
-    #[serde(default = "default_memory_max_mb")]
+    /// Maximum memory cache size in MiB, clamped to `16..=65_536`.
+    #[serde(
+        default = "default_memory_max_mb",
+        deserialize_with = "deserialize_memory_max_mb"
+    )]
     pub memory_max_mb: u64,
 
-    /// Memory cache TTL in seconds (0 = no expiry)
+    /// Memory cache TTL in seconds (`0` disables expiry).
     #[serde(default)]
     pub memory_ttl_seconds: u64,
 
-    /// Enable disk cache
     #[serde(default = "default_true")]
     pub disk_enabled: bool,
 
-    /// Disk cache directory (defaults to .cache/pdf-translator)
+    /// Disk cache directory (defaults to `$XDG_CACHE_HOME/pdf-translator` or `~/.cache/pdf-translator`).
     pub disk_path: Option<PathBuf>,
+}
+
+impl CacheConfig {
+    pub fn normalize(&mut self) {
+        self.memory_max_mb = self
+            .memory_max_mb
+            .clamp(MIN_MEMORY_MAX_MB, MAX_MEMORY_MAX_MB);
+    }
 }
 
 const fn default_true() -> bool {
     true
 }
 
-/// Lower bound for `memory_max_mb`; smaller values are clamped at load time.
-const MIN_MEMORY_MAX_MB: u64 = 16;
-/// Upper bound for `memory_max_mb`; larger values are clamped at load time.
-const MAX_MEMORY_MAX_MB: u64 = 65_536;
-
 const fn default_memory_max_mb() -> u64 {
     512
+}
+
+fn deserialize_memory_max_mb<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u64::deserialize(deserializer)?;
+    Ok(value.clamp(MIN_MEMORY_MAX_MB, MAX_MEMORY_MAX_MB))
 }
 
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             memory_enabled: true,
-            memory_max_mb: 512,
+            memory_max_mb: default_memory_max_mb(),
             memory_ttl_seconds: 0,
             disk_enabled: true,
             disk_path: None,
@@ -259,53 +434,40 @@ impl Default for CacheConfig {
     }
 }
 
-/// A vetted optional font family whose rendering capability can be advertised.
-///
-/// The application deliberately does not infer target-language support from
-/// arbitrary font metadata. Each kind has a fixed shaping script, language,
-/// and coverage contract; the user supplies only the local static TrueType file.
+/// Vetted optional font family whose rendering capability can be advertised
+/// after local TrueType validation and shaping probes succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FontPackKind {
-    /// Noto Sans CJK Simplified Chinese, horizontal writing only.
     NotoCjkSc,
-    /// Noto Sans Devanagari, initially advertised for Hindi.
     NotoSansDevanagari,
-    /// Noto Sans Thai.
     NotoSansThai,
 }
 
-/// An opt-in, user-installed static TrueType font pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FontPackConfig {
     pub kind: FontPackKind,
     pub path: PathBuf,
 }
 
-/// Application configuration
+/// Application configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// Source language
     #[serde(default = "default_source_lang")]
     pub source_lang: Lang,
 
-    /// Target language
     #[serde(default = "default_target_lang")]
     pub target_lang: Lang,
 
-    /// Translation text color
     #[serde(default)]
     pub text_color: TextColor,
 
-    /// Translator backend configuration
     #[serde(default)]
     pub translator: TranslatorConfig,
 
-    /// Cache configuration
     #[serde(default)]
     pub cache: CacheConfig,
 
-    /// Optional local font packs. No fonts are downloaded automatically.
     #[serde(default)]
     pub font_packs: Vec<FontPackConfig>,
 }
@@ -324,41 +486,33 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Load configuration from file.
-    ///
-    /// Relative font-pack paths are resolved against the directory containing
-    /// the config file, so packs are found regardless of the process working
-    /// directory. Parse and validation failures are returned as errors rather
-    /// than silently falling back to defaults.
-    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, crate::error::Error> {
+    /// Load configuration from `path`, resolving relative font-pack paths
+    /// against its parent directory. Parse and validation errors propagate.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let content = std::fs::read_to_string(path).map_err(|e| {
-            crate::error::Error::ConfigLoad(format!(
-                "Failed to read config file {}: {}",
-                path.display(),
-                e
+            Error::ConfigLoad(format!(
+                "Failed to read config file {}: {e}",
+                path.display()
             ))
         })?;
 
         let mut config: Self = toml::from_str(&content)
-            .map_err(|e| crate::error::Error::ConfigLoad(format!("Failed to parse config: {e}")))?;
-        config.validate_and_normalize();
-        config.resolve_font_pack_paths(path.parent().unwrap_or_else(|| std::path::Path::new("")));
+            .map_err(|e| Error::ConfigLoad(format!("Failed to parse config: {e}")))?;
+        config.normalize();
+        config.resolve_font_pack_paths(path.parent().unwrap_or_else(|| Path::new("")));
         Ok(config)
     }
 
-    /// Load from default locations (~/.config/pdf-translator/config.toml, ./config.toml).
-    ///
-    /// Returns `Err` when an existing config file fails to parse or validate.
-    /// Defaults are used only when no config file is found.
-    pub fn load() -> crate::error::Result<Self> {
-        Self::try_load_from(crate::util::config_dir())
+    /// Load from `$XDG_CONFIG_HOME/pdf-translator/config.toml` (or `~/.config/...`)
+    /// then `./config.toml`. Returns `Err` if an existing file is invalid;
+    /// falls back to defaults only when no config file exists.
+    pub fn load() -> Result<Self> {
+        Self::load_with_config_dir(crate::util::config_dir())
     }
 
-    /// Discovery shared by [`Self::load`]; `user_config_dir` is the
-    /// directory searched for `pdf-translator/config.toml`.
-    fn try_load_from(user_config_dir: Option<PathBuf>) -> crate::error::Result<Self> {
-        // Try user config
+    /// Discovery shared by [`Self::load`] with an explicit user config root.
+    pub fn load_with_config_dir(user_config_dir: Option<PathBuf>) -> Result<Self> {
         if let Some(config_dir) = user_config_dir {
             let user_config = config_dir.join("pdf-translator").join("config.toml");
             if user_config.exists() {
@@ -367,30 +521,31 @@ impl AppConfig {
             }
         }
 
-        // Try local config
         let local_config = PathBuf::from("config.toml");
         if local_config.exists() {
             tracing::debug!("Loaded config from ./config.toml");
             return Self::from_file(&local_config);
         }
 
-        // No config file found: defaults are safe.
         tracing::debug!("No config file found, using defaults");
         Ok(Self::default())
     }
 
-    /// Apply load-time clamping so a typo in a config file cannot produce
-    /// degenerate runtime behavior (absurd cache sizes).
-    fn validate_and_normalize(&mut self) {
-        self.cache.memory_max_mb = self
-            .cache
-            .memory_max_mb
-            .clamp(MIN_MEMORY_MAX_MB, MAX_MEMORY_MAX_MB);
+    /// Clamp all bounded configuration values and sanitize color channels.
+    pub fn normalize(&mut self) {
+        self.text_color = self.text_color.normalized().into();
+        self.translator.normalize();
+        self.cache.normalize();
     }
 
-    /// Resolve relative font-pack paths against `base_dir` (the directory of the
-    /// config file the values came from). Absolute paths are left untouched.
-    fn resolve_font_pack_paths(&mut self, base_dir: &std::path::Path) {
+    /// Return a normalized copy of this configuration.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.normalize();
+        self
+    }
+
+    fn resolve_font_pack_paths(&mut self, base_dir: &Path) {
         for pack in &mut self.font_packs {
             if pack.path.is_relative() {
                 pack.path = base_dir.join(&pack.path);
@@ -399,31 +554,18 @@ impl AppConfig {
     }
 }
 
-/// A language option for UI dropdowns
 #[derive(Debug, Clone)]
 pub struct LanguageOption {
-    /// ISO language code (e.g., "en", "fr", "zh-CN")
     pub code: &'static str,
-    /// Display name (e.g., "English", "French")
     pub name: &'static str,
-    /// Flag emoji
     pub flag: &'static str,
 }
 
-/// Canonical language data: every {code, name, flag} triple is defined exactly
-/// once here, and [`source_languages`], [`target_languages`], and
-/// [`optional_target`] are derived from it by filtering.
-///
-/// The table is ordered as the [`source_languages`] dropdown; the target
-/// dropdown order is preserved separately by [`TARGET_LANGUAGE_CODES`].
 #[derive(Clone, Copy)]
 struct LanguageEntry {
     code: &'static str,
     name: &'static str,
     flag: &'static str,
-    /// `Some(label)` when this language is a pack-only optional target; `label`
-    /// is the text shown in the optional-target dropdown (it may differ from
-    /// `name`, e.g. "Chinese (Simplified, horizontal)").
     optional_label: Option<&'static str>,
 }
 
@@ -544,12 +686,10 @@ static ALL_LANGUAGES: &[LanguageEntry] = &[
     },
 ];
 
-/// Codes advertised as render targets, in [`target_languages`] dropdown order.
 static TARGET_LANGUAGE_CODES: &[&str] = &[
     "en", "fr", "de", "es", "it", "pt", "el", "ru", "uk", "bg", "he", "fa", "ur", "ar",
 ];
 
-/// Look up a language in the canonical table by code.
 fn lookup_language(code: &str) -> Option<LanguageEntry> {
     ALL_LANGUAGES
         .iter()
@@ -557,8 +697,6 @@ fn lookup_language(code: &str) -> Option<LanguageEntry> {
         .copied()
 }
 
-/// Languages available as translation source.
-/// Includes all languages since input encoding is handled by the translation API.
 pub fn source_languages() -> Vec<LanguageOption> {
     ALL_LANGUAGES
         .iter()
@@ -570,8 +708,6 @@ pub fn source_languages() -> Vec<LanguageOption> {
         .collect()
 }
 
-/// Languages available as translation targets.
-/// Limited to scripts the bundled font and PDF renderer can render correctly.
 pub fn target_languages() -> Vec<LanguageOption> {
     TARGET_LANGUAGE_CODES
         .iter()
@@ -595,189 +731,5 @@ pub(crate) fn optional_target(code: &str) -> Option<LanguageOption> {
     })
 }
 
-/// Default source language code
 pub const DEFAULT_SOURCE_LANG: &str = "fr";
-/// Default target language code
 pub const DEFAULT_TARGET_LANG: &str = "en";
-
-#[cfg(test)]
-mod language_tests {
-    use std::collections::BTreeSet;
-
-    use super::{AppConfig, source_languages, target_languages};
-
-    #[test]
-    fn every_render_target_is_also_available_as_a_source() {
-        let source_codes = source_languages()
-            .into_iter()
-            .map(|language| language.code)
-            .collect::<BTreeSet<_>>();
-
-        for target in target_languages() {
-            assert!(
-                source_codes.contains(target.code),
-                "render target {} is missing from source languages",
-                target.code
-            );
-        }
-    }
-    #[test]
-    fn optional_targets_are_not_advertised_without_validated_packs() -> crate::error::Result<()> {
-        let targets =
-            crate::FontRegistry::from_config(&AppConfig::default())?.available_target_languages();
-        for optional in ["zh-CN", "hi", "th"] {
-            assert!(!targets.iter().any(|language| language.code == optional));
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-mod config_tests {
-    use std::path::PathBuf;
-
-    use super::AppConfig;
-
-    #[test]
-    fn retry_and_cache_values_are_clamped_on_load() -> crate::error::Result<()> {
-        let directory = tempfile::tempdir().expect("temp directory");
-        let path = directory.path().join("config.toml");
-        std::fs::write(
-            &path,
-            r#"
-[translator]
-api_base = "http://localhost:11434/v1"
-model = "test"
-retry_count = 99
-retry_delay_ms = 999_999_999
-
-[cache]
-memory_max_mb = 99_999_999
-"#,
-        )?;
-        let config = AppConfig::from_file(&path)?;
-        assert_eq!(config.translator.retry_count, 10);
-        assert_eq!(config.translator.retry_delay_ms, 60_000);
-        assert_eq!(config.cache.memory_max_mb, 65_536);
-        Ok(())
-    }
-
-    #[test]
-    fn small_values_are_clamped_upward_on_load() -> crate::error::Result<()> {
-        let directory = tempfile::tempdir().expect("temp directory");
-        let path = directory.path().join("config.toml");
-        std::fs::write(
-            &path,
-            "
-[cache]
-memory_max_mb = 0
-",
-        )?;
-        let config = AppConfig::from_file(&path)?;
-        assert_eq!(config.cache.memory_max_mb, 16);
-        Ok(())
-    }
-
-    #[test]
-    fn negative_retry_values_clamp_to_zero() -> crate::error::Result<()> {
-        let directory = tempfile::tempdir().expect("temp directory");
-        let path = directory.path().join("config.toml");
-        std::fs::write(
-            &path,
-            r#"
-[translator]
-api_base = "http://localhost:11434/v1"
-model = "test"
-retry_count = -3
-retry_delay_ms = -1
-"#,
-        )?;
-        let config = AppConfig::from_file(&path)?;
-        assert_eq!(config.translator.retry_count, 0);
-        assert_eq!(config.translator.retry_delay_ms, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn parse_failure_in_existing_file_is_an_error() -> crate::error::Result<()> {
-        let directory = tempfile::tempdir().expect("temp directory");
-        let path = directory.path().join("config.toml");
-        // Unterminated table header: a TOML parse error.
-        std::fs::write(&path, "[translator\nretry_count = 3")?;
-        assert!(AppConfig::from_file(&path).is_err());
-
-        // Wrong value type for a known key: a deserialization error.
-        std::fs::write(&path, "[translator]\nretry_count = \"three\"\n")?;
-        assert!(AppConfig::from_file(&path).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn try_load_propagates_errors_of_existing_config_and_defaults_without_one()
-    -> crate::error::Result<()> {
-        let directory = tempfile::tempdir().expect("temp directory");
-        let config_dir = directory.path().join("pdf-translator");
-        std::fs::create_dir_all(&config_dir)?;
-        std::fs::write(
-            config_dir.join("config.toml"),
-            "[translator\nretry_count = 3",
-        )?;
-
-        let broken = AppConfig::try_load_from(Some(directory.path().to_path_buf()));
-
-        // Remove the config: the same search must now fall back to defaults.
-        std::fs::remove_file(config_dir.join("config.toml"))?;
-        let defaults = AppConfig::try_load_from(Some(directory.path().to_path_buf()))?;
-
-        assert!(
-            broken.is_err(),
-            "broken existing config must propagate, got {broken:?}"
-        );
-        assert_eq!(defaults.source_lang.as_str(), "fr");
-        assert_eq!(defaults.translator.retry_count, 3);
-        Ok(())
-    }
-
-    #[test]
-    fn relative_font_pack_paths_resolve_against_config_directory() -> crate::error::Result<()> {
-        let directory = tempfile::tempdir().expect("temp directory");
-        let path = directory.path().join("config.toml");
-        std::fs::write(
-            &path,
-            r#"
-[[font_packs]]
-kind = "noto_cjk_sc"
-path = "fonts/NotoSansCJKsc-Regular.otf"
-"#,
-        )?;
-        let config = AppConfig::from_file(&path)?;
-        assert_eq!(config.font_packs.len(), 1);
-        assert_eq!(
-            config.font_packs[0].path,
-            directory.path().join("fonts/NotoSansCJKsc-Regular.otf")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn absolute_font_pack_paths_are_left_unchanged() -> crate::error::Result<()> {
-        let directory = tempfile::tempdir().expect("temp directory");
-        let path = directory.path().join("config.toml");
-        std::fs::write(
-            &path,
-            r#"
-[[font_packs]]
-kind = "noto_sans_devanagari"
-path = "/usr/share/fonts/NotoSansDevanagari-Regular.ttf"
-"#,
-        )?;
-        let config = AppConfig::from_file(&path)?;
-        assert_eq!(config.font_packs.len(), 1);
-        assert_eq!(
-            config.font_packs[0].path,
-            PathBuf::from("/usr/share/fonts/NotoSansDevanagari-Regular.ttf")
-        );
-        Ok(())
-    }
-}

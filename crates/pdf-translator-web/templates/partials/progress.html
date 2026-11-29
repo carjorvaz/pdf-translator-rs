@@ -1,5 +1,5 @@
 {# Progress for translate-all. The initial response owns the EventSource; SSE events replace only its child. #}
-{% if connect_sse %}
+{% if self.connect_sse() %}
 <div id="progress-area"
      hx-ext="sse"
      sse-connect="/api/translate-all/{{ session_id }}/stream"
@@ -9,13 +9,13 @@
      hx-swap="outerHTML">
 {% endif %}
 
-{% if done %}
+{% if self.is_done() %}
 <div id="progress-body"
      role="status"
      aria-live="polite"
      _="init add .auto-hide to #progress-area then remove @disabled from #settings-fieldset then remove @disabled from #translate-btn then remove @disabled from #translate-all-btn">
-    <div class="progress-bar" role="progressbar" aria-valuenow="{% if has_error %}{{ self.percent() }}{% else %}100{% endif %}" aria-valuemin="0" aria-valuemax="100" aria-label="Translation progress"><div class="progress-fill" style="width: {% if has_error %}{{ self.percent() }}{% else %}100{% endif %}%"></div></div>
-    <div class="progress-text">{{ message }}</div>
+    <div class="progress-bar" role="progressbar" aria-valuenow="{{ self.percent() }}" aria-valuemin="0" aria-valuemax="100" aria-label="Translation progress"><div class="progress-fill" style="width: {{ self.percent() }}%"></div></div>
+    <div class="progress-text">{{ self.message() }}</div>
 </div>
 
 {# Completion is global: it never replaces a page-specific action or translated image. #}
@@ -28,10 +28,10 @@
      aria-busy="true"
      _="init add @disabled to #settings-fieldset then add @disabled to #translate-btn then add @disabled to #translate-all-btn">
     <div class="progress-bar" role="progressbar" aria-valuenow="{{ self.percent() }}" aria-valuemin="0" aria-valuemax="100" aria-label="Translation progress"><div class="progress-fill" style="width: {{ self.percent() }}%"></div></div>
-    <div class="progress-text">{{ message }}</div>
+    <div class="progress-text">{{ self.message() }}</div>
 </div>
 {% endif %}
 
-{% if connect_sse %}
+{% if self.connect_sse() %}
 </div>
 {% endif %}

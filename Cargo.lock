@@ -1866,8 +1866,11 @@ name = "pdf-translator-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
+ "futures",
  "harfrust",
  "image",
+ "libc",
  "lopdf",
  "moka",
  "mupdf",
@@ -1881,6 +1884,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-script",
@@ -1896,12 +1900,18 @@ dependencies = [
  "askama",
  "askama_web",
  "async-stream",
+ "async-trait",
  "axum",
  "axum-extra",
  "clap",
  "dotenvy",
  "futures",
+ "image",
+ "lopdf",
+ "moka",
+ "mupdf",
  "pdf-translator-core",
+ "reqwest",
  "serde",
  "tempfile",
  "thiserror",
@@ -1911,6 +1921,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webp",
 ]
 
 [[package]]

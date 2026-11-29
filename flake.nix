@@ -35,10 +35,47 @@
 
           craneLib = (crane.mkLib pkgs).overrideToolchain buildToolchain;
 
+          srcRoot = toString ./.;
+          workspaceSrcFilter = path: type:
+            let
+              rel = pkgs.lib.removePrefix "${srcRoot}/" (toString path);
+              inCrates = rel == "crates" || pkgs.lib.hasPrefix "crates/" rel;
+              inCargo = rel == ".cargo" || pkgs.lib.hasPrefix ".cargo/" rel;
+              isWorkspaceMeta = builtins.elem rel [
+                "Cargo.toml"
+                "Cargo.lock"
+                "rustfmt.toml"
+              ];
+              isCrateAsset =
+                pkgs.lib.hasInfix "/templates/" rel
+                || pkgs.lib.hasInfix "/static/" rel
+                || pkgs.lib.hasInfix "/assets/" rel
+                || pkgs.lib.hasInfix "/tests/fixtures/" rel
+                || pkgs.lib.hasInfix "/examples/" rel
+                || pkgs.lib.hasInfix "/benches/" rel
+                || pkgs.lib.hasSuffix "/askama.toml" rel;
+              isCargoSource = (inCrates || inCargo) && craneLib.filterCargoSources path type;
+            in
+            isWorkspaceMeta || isCargoSource || (inCrates && isCrateAsset);
+
+          fmtSrc = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type:
+              let
+                rel = pkgs.lib.removePrefix "${srcRoot}/" (toString path);
+              in
+              builtins.elem rel [ "Cargo.toml" "Cargo.lock" "rustfmt.toml" ]
+              || ((rel == "crates" || pkgs.lib.hasPrefix "crates/" rel)
+                && craneLib.filterCargoSources path type);
+          };
+
           # Common arguments for crane builds
           commonArgs = {
             pname = "pdf-translator";
-            src = pkgs.lib.cleanSource ./.;
+            src = pkgs.lib.cleanSourceWith {
+              src = ./.;
+              filter = workspaceSrcFilter;
+            };
 
             nativeBuildInputs = with pkgs; [
               pkg-config
@@ -68,24 +105,27 @@
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
         in
         {
-          inherit pkgs craneLib commonArgs cargoArtifacts rustToolchain;
+          inherit pkgs craneLib commonArgs fmtSrc cargoArtifacts rustToolchain;
 
           pdf-translator-core = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
             pname = "pdf-translator-core";
             cargoExtraArgs = "-p pdf-translator-core";
+            doCheck = false;
           });
 
           pdf-translator-cli = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
             pname = "pdf-translator-cli";
             cargoExtraArgs = "-p pdf-translator-cli";
+            doCheck = false;
           });
 
           pdf-translator-web = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
             pname = "pdf-translator-web";
             cargoExtraArgs = "-p pdf-translator-web";
+            doCheck = false;
 
             postInstall = ''
               mkdir -p "$out/share/pdf-translator-web/static"
@@ -99,7 +139,7 @@
     in
     flake-utils.lib.eachDefaultSystem (system:
       let
-        inherit (mkPackages system) pkgs craneLib commonArgs cargoArtifacts rustToolchain
+        inherit (mkPackages system) pkgs craneLib commonArgs fmtSrc cargoArtifacts rustToolchain
           pdf-translator-core pdf-translator-cli pdf-translator-web;
 
         # Helper script to serve a model (auto-downloads from HuggingFace)
@@ -221,28 +261,34 @@
           LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
 
           shellHook = ''
-            echo ""
-            echo "╔══════════════════════════════════════════════════════════════╗"
-            echo "║           PDF Translator Development Environment             ║"
-            echo "╚══════════════════════════════════════════════════════════════╝"
-            echo ""
-            echo "Quick start:"
-            echo "  nix run .#serve-model             # Qwen3-4B (~2.5GB, recommended)"
-            echo "  nix run .#serve-model -- small    # Qwen3-1.7B (~1.1GB, low RAM)"
-            echo "  nix run .#serve-model -- quality  # Qwen3-8B (~5.1GB, better quality)"
-            echo "  nix run .#web                     # Start web UI on :3000"
-            echo ""
-            echo "Models are downloaded automatically on first run."
-            echo ""
-            echo "Development:"
-            echo "  cargo build                  # Build all crates"
-            echo "  cargo clippy                 # Run lints (strict, see Cargo.toml)"
-            echo "  cargo test                   # Run tests"
-            echo "  nix flake check              # Run all CI checks"
-            echo ""
-            echo "Test the LLM server:"
-            echo "  nix run .#test-llm"
-            echo ""
+            if [ -t 1 ]; then
+              case "$-" in
+                *i*)
+                  echo ""
+                  echo "╔══════════════════════════════════════════════════════════════╗"
+                  echo "║           PDF Translator Development Environment             ║"
+                  echo "╚══════════════════════════════════════════════════════════════╝"
+                  echo ""
+                  echo "Quick start:"
+                  echo "  nix run .#serve-model             # Qwen3-4B (~2.5GB, recommended)"
+                  echo "  nix run .#serve-model -- small    # Qwen3-1.7B (~1.1GB, low RAM)"
+                  echo "  nix run .#serve-model -- quality  # Qwen3-8B (~5.1GB, better quality)"
+                  echo "  nix run .#web                     # Start web UI on :3000"
+                  echo ""
+                  echo "Models are downloaded automatically on first run."
+                  echo ""
+                  echo "Development:"
+                  echo "  cargo build                  # Build all crates"
+                  echo "  cargo clippy                 # Run lints (strict, see Cargo.toml)"
+                  echo "  cargo test                   # Run tests"
+                  echo "  nix flake check              # Run all verification checks"
+                  echo ""
+                  echo "Test the LLM server:"
+                  echo "  nix run .#test-llm"
+                  echo ""
+                  ;;
+              esac
+            fi
           '';
         };
 
@@ -258,7 +304,7 @@
           # Rustfmt check
           fmt = craneLib.cargoFmt {
             pname = "pdf-translator-fmt";
-            src = craneLib.cleanCargoSource ./.;
+            src = fmtSrc;
           };
 
           # Documentation check

@@ -6,32 +6,26 @@ use lopdf::Document as LoDocument;
 use mupdf::{Document as MuDocument, MetadataName};
 use sha2::{Digest, Sha256};
 
+use super::page_index::PageIndex;
 use crate::error::{Error, Result};
 
 /// Maximum number of pages accepted from an untrusted PDF.
-///
-/// This bounds the work performed by page-oriented translation operations.
 pub const MAX_PAGE_COUNT: usize = 2_000;
 
-/// Thread-safe wrapper around a PDF document
+/// Immutable, cheaply cloneable wrapper around raw PDF bytes and lazy low-level
+/// parsed state.
 #[derive(Clone)]
 pub struct PdfDocument {
-    /// The raw PDF bytes (kept for potential re-processing)
     bytes: Arc<Vec<u8>>,
-    /// Number of pages
     page_count: usize,
-    /// Content-based cache ID (SHA-256 hex), computed once on load
     cache_id: String,
-    /// Lazily parsed low-level document, shared by clones for semantic extraction.
     lopdf: Arc<OnceLock<Option<LoDocument>>>,
 }
 
 impl PdfDocument {
-    /// Open a PDF from bytes
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Self> {
         let bytes = bytes.into();
 
-        // Open document to validate encryption and read the page count
         let doc = MuDocument::from_bytes(&bytes, "")
             .map_err(|e| Error::PdfOpen(format!("Failed to parse PDF: {e}")))?;
 
@@ -82,7 +76,6 @@ impl PdfDocument {
         })
     }
 
-    /// Open a PDF from a file path
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let bytes = std::fs::read(path.as_ref()).map_err(|e| {
             Error::PdfOpen(format!(
@@ -94,46 +87,40 @@ impl PdfDocument {
         Self::from_bytes(bytes)
     }
 
-    /// Get number of pages
     pub const fn page_count(&self) -> usize {
         self.page_count
     }
 
-    /// Get raw PDF bytes as a slice.
+    /// Validate a 0-based `usize` page number against this document's page count.
+    pub fn page_index(&self, page_num: usize) -> Result<PageIndex> {
+        PageIndex::try_from_page_num(page_num, self.page_count)
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// Get raw PDF bytes as a reference-counted pointer.
-    ///
-    /// Use this when you need to share the bytes across threads or store them
-    /// without copying. This is an O(1) operation that only increments the
-    /// reference count.
     pub fn bytes_arc(&self) -> Arc<Vec<u8>> {
         Arc::clone(&self.bytes)
     }
 
-    /// Open the document for operations (creates a temporary handle)
     pub(crate) fn open_document(&self) -> Result<MuDocument> {
         MuDocument::from_bytes(&self.bytes, "")
             .map_err(|e| Error::PdfOpen(format!("Failed to open document: {e}")))
     }
 
-    /// Parse the low-level document at most once and share it across page extractors.
+    /// Parse the low-level document at most once and share it across clones.
     pub(crate) fn lopdf_document(&self) -> Option<&LoDocument> {
         self.lopdf
             .get_or_init(|| LoDocument::load_mem(&self.bytes).ok())
             .as_ref()
     }
 
-    #[cfg(test)]
-    pub(crate) fn lopdf_cache_initialized(&self) -> bool {
+    /// Returns whether the lazy `lopdf` parser cache has been initialized.
+    pub fn lopdf_cache_initialized(&self) -> bool {
         self.lopdf.get().is_some()
     }
 
-    /// Cache key component derived from document content.
-    ///
-    /// SHA-256 hash of the PDF bytes, computed once on load.
     pub fn cache_id(&self) -> &str {
         &self.cache_id
     }

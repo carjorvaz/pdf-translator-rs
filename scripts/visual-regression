@@ -21,9 +21,16 @@ esac
 
 if [[ "$update" == 1 ]]; then
   printf 'Regenerating checked-in visual metrics with the pinned Nix environment...\n'
-  exec nix develop --command env PDF_TRANSLATOR_UPDATE_GOLDENS=1 \
+  exec nix develop --command env \
+    CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
+    CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}" \
+    CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
+    PDF_TRANSLATOR_UPDATE_GOLDENS=1 \
     cargo test -p pdf-translator-core --test visual_regression -- --nocapture
 fi
 
-exec nix develop --command \
+exec nix develop --command env \
+  CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
+  CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}" \
+  CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
   cargo test -p pdf-translator-core --test visual_regression -- --nocapture

@@ -9,6 +9,10 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = ["webp"]
+webp = ["dep:webp"]
+
 [dependencies]
 # Async runtime
 tokio = { workspace = true }
@@ -24,7 +28,7 @@ thiserror = { workspace = true }
 mupdf = { workspace = true }
 lopdf = { workspace = true }
 image = { workspace = true }
-webp = { workspace = true }
+webp = { workspace = true, optional = true }
 
 # HTTP client
 reqwest = { workspace = true }
@@ -37,11 +41,14 @@ toml = { workspace = true }
 
 # Async utilities
 async-trait = { workspace = true }
+futures = { workspace = true }
 
 # Logging
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 # Misc
+bytes = { workspace = true }
 sha2 = { workspace = true }
 
 # Font handling
@@ -52,9 +59,16 @@ unicode-bidi = { workspace = true }
 unicode-linebreak = { workspace = true }
 unicode-script = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tempfile = { workspace = true }
+
+[[bench]]
+name = "pipeline"
+harness = false
 
 [lints]
 workspace = true

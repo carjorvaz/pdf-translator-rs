@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+usage() {
+  cat <<EOF
+usage: $0 [options]
+
+Run Nix-backed repository verification gates and optional pipeline benchmarks.
+
+Options:
+  --quick       Run static checks, fmt, clippy, and test (skip doc and nix-flake)
+  --bench       Also run pipeline benchmark (cargo bench -p pdf-translator-core --bench pipeline)
+  --bench-json  Also run pipeline benchmark with --json output for hillclimbing
+  --offline     Pass --offline to cargo and nix commands (same as VERIFY_OFFLINE=1)
+  -h, --help    Show this help message and exit
+
+Environment:
+  VERIFY_OFFLINE=1  Pass --offline to cargo and nix commands
+EOF
+}
+
+quick=0
+bench_mode="none"
+offline=0
+if [[ "${VERIFY_OFFLINE:-0}" == "1" ]]; then
+  offline=1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --quick)
+      quick=1
+      ;;
+    --bench)
+      if [[ "$bench_mode" == "none" ]]; then
+        bench_mode="table"
+      fi
+      ;;
+    --bench-json)
+      bench_mode="json"
+      ;;
+    --offline)
+      offline=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'error: unknown option: %s\n\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+if ! command -v nix >/dev/null 2>&1; then
+  printf 'error: Nix is required; install it from https://nixos.org/download/\n' >&2
+  exit 127
+fi
+
+cargo_offline=()
+nix_offline=()
+if [[ "$offline" == "1" ]]; then
+  cargo_offline=(--offline)
+  nix_offline=(--offline)
+fi
+
+stage_names=()
+stage_statuses=()
+stage_elapsed=()
+total_start="$SECONDS"
+
+print_summary() {
+  local overall="$1"
+  local total_elapsed=$((SECONDS - total_start))
+  local i
+  printf '\nVerification summary (%s, total %ss):\n' "$overall" "$total_elapsed"
+  for ((i = 0; i < ${#stage_names[@]}; i++)); do
+    printf '  %-16s %-4s %4ss\n' "${stage_names[$i]}" "${stage_statuses[$i]}" "${stage_elapsed[$i]}"
+  done
+}
+
+run_stage() {
+  local name="$1"
+  shift
+  local start="$SECONDS"
+  printf '\n==> [%s] starting...\n' "$name"
+  if "$@"; then
+    local elapsed=$((SECONDS - start))
+    stage_names+=("$name")
+    stage_statuses+=("PASS")
+    stage_elapsed+=("$elapsed")
+    printf '==> [%s] PASS (%ss)\n' "$name" "$elapsed"
+  else
+    local rc=$?
+    local elapsed=$((SECONDS - start))
+    stage_names+=("$name")
+    stage_statuses+=("FAIL")
+    stage_elapsed+=("$elapsed")
+    printf '==> [%s] FAIL (%ss, exit %d)\n' "$name" "$elapsed" "$rc" >&2
+    print_summary "FAIL"
+    exit "$rc"
+  fi
+}
+
+run_nix_env() {
+  nix develop "${nix_offline[@]+"${nix_offline[@]}"}" --command env \
+    CARGO_PROFILE_DEV_DEBUG=0 \
+    CARGO_PROFILE_TEST_DEBUG=0 \
+    CARGO_INCREMENTAL=0 \
+    "$@"
+}
+
+# Stage functions are invoked inside `if "$@"; then` (where `set -e` is
+# suppressed), so every multi-command stage must propagate errors explicitly.
+stage_static_checks() {
+  local failed=0
+  local cfg_test_matches
+  local rc=0
+  cfg_test_matches="$(grep -rnE --include='*.rs' '#\[[[:space:]]*cfg[[:space:]]*\([[:space:]]*test[[:space:]]*\)[[:space:]]*\]' crates/*/src)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'error: forbidden #[cfg(test)] found under crates/*/src/:\n%s\n' "$cfg_test_matches" >&2
+    failed=1
+  elif [[ "$rc" -ne 1 ]]; then
+    printf 'error: grep failed while checking crates/*/src/ (exit %d)\n' "$rc" >&2
+    failed=1
+  fi
+
+  if [[ -e docs || -L docs ]]; then
+    printf 'error: forbidden path exists: docs/\n' >&2
+    failed=1
+  fi
+  if [[ -e .skills || -L .skills ]]; then
+    printf 'error: forbidden path exists: .skills/\n' >&2
+    failed=1
+  fi
+
+  return "$failed"
+}
+
+stage_fmt() {
+  run_nix_env cargo fmt --all -- --check
+}
+
+stage_clippy() {
+  run_nix_env cargo clippy --all-targets --all-features \
+    "${cargo_offline[@]+"${cargo_offline[@]}"}" -- -D warnings
+}
+
+stage_doc() {
+  run_nix_env RUSTDOCFLAGS="-D warnings" \
+    cargo doc --workspace --no-deps "${cargo_offline[@]+"${cargo_offline[@]}"}"
+}
+
+stage_test() {
+  run_nix_env cargo test --workspace "${cargo_offline[@]+"${cargo_offline[@]}"}"
+}
+
+stage_nix_flake() {
+  nix flake show --no-write-lock-file "${nix_offline[@]+"${nix_offline[@]}"}" || return $?
+  local stdout_bytes
+  stdout_bytes="$(nix develop "${nix_offline[@]+"${nix_offline[@]}"}" --command true | wc -c | tr -d '[:space:]')" || return $?
+  if [[ "$stdout_bytes" != "0" ]]; then
+    printf 'error: non-interactive `nix develop --command true` emitted %s bytes to stdout (expected 0)\n' "$stdout_bytes" >&2
+    return 1
+  fi
+}
+
+stage_bench() {
+  if [[ "$bench_mode" == "json" ]]; then
+    run_nix_env cargo bench -p pdf-translator-core --bench pipeline \
+      "${cargo_offline[@]+"${cargo_offline[@]}"}" -- --json
+  else
+    run_nix_env cargo bench -p pdf-translator-core --bench pipeline \
+      "${cargo_offline[@]+"${cargo_offline[@]}"}"
+  fi
+}
+
+run_stage "static-checks" stage_static_checks
+run_stage "fmt" stage_fmt
+run_stage "clippy" stage_clippy
+if [[ "$quick" == "0" ]]; then
+  run_stage "doc" stage_doc
+fi
+run_stage "test" stage_test
+if [[ "$quick" == "0" ]]; then
+  run_stage "nix-flake" stage_nix_flake
+fi
+if [[ "$bench_mode" != "none" ]]; then
+  run_stage "bench" stage_bench
+fi
+
+print_summary "PASS"

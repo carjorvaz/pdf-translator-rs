@@ -1,14 +1,14 @@
 {# Dual-panel viewer - Original and Translated side by side #}
-<div id="viewer" class="{{ viewer_class }}">
+<div id="viewer" class="{{ self.view_mode.viewer_class() }}">
     <div class="viewer-body">
         <div class="panel" id="original-panel">
             <img id="original-img" class="page-image" src="/api/page/{{ session_id }}/{{ page }}" alt="Original page" decoding="async">
         </div>
         <div class="panel" id="translated-panel">
             <div id="translated-content" aria-live="polite" aria-atomic="true">
-                {% if is_translated %}
+                {% if self.is_translated() %}
                 <img class="page-image" src="/api/page/{{ session_id }}/{{ page }}?translated=1" alt="Translated page {{ page + 1 }}" decoding="async">
-                {% elif auto_translate %}
+                {% elif self.auto_translate.is_enabled() %}
                 {# Auto-trigger translation on page load when auto-translate is enabled #}
                 <div class="placeholder"
                      hx-post="/api/translate/{{ session_id }}/{{ page + 1 }}"

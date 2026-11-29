@@ -1,40 +1,31 @@
-use image::{ImageEncoder, RgbaImage};
+use std::time::Instant;
+
+use image::{ImageEncoder, RgbImage, RgbaImage};
 use mupdf::{Colorspace, Matrix, Rect};
+use tracing::info_span;
+#[cfg(feature = "webp")]
 use webp::Encoder as WebpEncoder;
 
 use super::document::PdfDocument;
 use super::page_index::PageIndex;
 use crate::error::{Error, Result};
 
-/// Rendered page dimensions
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageSize {
     pub width: u32,
     pub height: u32,
 }
 
-/// Default scale factor for rendering (2.0 for high DPI)
 pub const DEFAULT_RENDER_SCALE: f32 = 2.0;
-
-/// Maximum width or height supported by the WebP bitstream format.
 pub const MAX_WEBP_DIMENSION: u32 = 16_383;
-
-/// Maximum number of pixels allocated for a rendered page.
-///
-/// RGBA conversion alone uses four bytes per pixel, in addition to MuPDF's
-/// raster and encoder working memory.
 pub const MAX_RENDER_PIXELS: u64 = 32_000_000;
 
-/// Page renderer for PDF documents
 pub struct PageRenderer<'a> {
-    /// The PDF document to render
     pub doc: &'a PdfDocument,
-    /// Scale factor for rendering
     pub scale: f32,
 }
 
 impl<'a> PageRenderer<'a> {
-    /// Create a renderer with default scale (2.0)
     pub const fn new(doc: &'a PdfDocument) -> Self {
         Self {
             doc,
@@ -42,15 +33,13 @@ impl<'a> PageRenderer<'a> {
         }
     }
 
-    /// Create a renderer with custom scale
     pub const fn with_scale(doc: &'a PdfDocument, scale: f32) -> Self {
         Self { doc, scale }
     }
 
-    /// Get the size of a page at the current scale
-    pub fn page_size(&self, page_num: usize) -> Result<PageSize> {
-        let page_index = PageIndex::try_from_page_num(page_num, self.doc.page_count())?;
-
+    pub fn page_size(&self, page: PageIndex) -> Result<PageSize> {
+        let page_index = self.doc.page_index(page.as_usize())?;
+        let page_num = page_index.as_usize();
         let doc = self.doc.open_document()?;
         let page = doc
             .load_page(page_index.into())
@@ -67,10 +56,10 @@ impl<'a> PageRenderer<'a> {
         self.validated_page_size(bounds, page_num)
     }
 
-    /// Render a page to an RGBA image buffer
-    pub fn render_page(&self, page_num: usize) -> Result<RgbaImage> {
-        let page_index = PageIndex::try_from_page_num(page_num, self.doc.page_count())?;
-
+    /// Render a page directly to an opaque 3-channel RGB image buffer.
+    pub fn render_page_rgb(&self, page: PageIndex) -> Result<RgbImage> {
+        let page_index = self.doc.page_index(page.as_usize())?;
+        let page_num = page_index.as_usize();
         let doc = self.doc.open_document()?;
         let page = doc
             .load_page(page_index.into())
@@ -140,70 +129,111 @@ impl<'a> PageRenderer<'a> {
                 ),
             });
         }
-        let rgba_len = pixel_count.checked_mul(4).ok_or_else(|| Error::PdfRender {
-            page: page_num,
-            reason: "RGBA buffer size overflowed".to_string(),
-        })?;
-        let mut rgba_pixels = Vec::with_capacity(rgba_len);
 
-        if n == 3 {
-            for chunk in pixels.chunks_exact(3) {
-                rgba_pixels.extend_from_slice(chunk);
-                rgba_pixels.push(255);
-            }
+        let rgb_pixels = if n == 3 {
+            pixels.to_vec()
         } else {
+            let rgb_len = pixel_count.checked_mul(3).ok_or_else(|| Error::PdfRender {
+                page: page_num,
+                reason: "RGB buffer size overflowed".to_string(),
+            })?;
+            let mut expanded = Vec::with_capacity(rgb_len);
             for &sample in pixels {
-                rgba_pixels.extend_from_slice(&[sample, sample, sample, 255]);
+                expanded.extend_from_slice(&[sample, sample, sample]);
             }
-        }
+            expanded
+        };
 
-        RgbaImage::from_raw(img_width, img_height, rgba_pixels).ok_or_else(|| Error::PdfRender {
+        RgbImage::from_raw(img_width, img_height, rgb_pixels).ok_or_else(|| Error::PdfRender {
             page: page_num,
-            reason: "Failed to create image buffer".to_string(),
+            reason: "Failed to create RGB image buffer".to_string(),
         })
     }
 
-    /// Render a page to PNG bytes
-    pub fn render_page_png(&self, page_num: usize) -> Result<Vec<u8>> {
-        let img = self.render_page(page_num)?;
+    /// Render a page to an RGBA image buffer (opaque alpha = 255).
+    pub fn render_page(&self, page: PageIndex) -> Result<RgbaImage> {
+        let rgb = self.render_page_rgb(page)?;
+        let width = rgb.width();
+        let height = rgb.height();
+        let raw = rgb.into_raw();
+        let mut rgba = Vec::with_capacity((raw.len() / 3).saturating_mul(4));
+        for chunk in raw.chunks_exact(3) {
+            rgba.extend_from_slice(chunk);
+            rgba.push(255);
+        }
+        RgbaImage::from_raw(width, height, rgba).ok_or_else(|| Error::PdfRender {
+            page: page.as_usize(),
+            reason: "Failed to create RGBA image buffer".to_string(),
+        })
+    }
 
+    pub fn render_page_png(&self, page: PageIndex) -> Result<Vec<u8>> {
+        let page_index = self.doc.page_index(page.as_usize())?;
+        let page_num = page_index.as_usize();
+        let span = info_span!(
+            "render_page",
+            page = page_num,
+            scale = self.scale,
+            format = "png",
+            bytes = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+        );
+        let _guard = span.enter();
+        let started = Instant::now();
+
+        let img = self.render_page_rgb(page_index)?;
         let mut png_data = Vec::new();
-        // Use fast compression for better performance (still lossless)
         let encoder = image::codecs::png::PngEncoder::new_with_quality(
             &mut png_data,
             image::codecs::png::CompressionType::Fast,
             image::codecs::png::FilterType::Adaptive,
         );
-
         encoder
             .write_image(
                 img.as_raw(),
                 img.width(),
                 img.height(),
-                image::ExtendedColorType::Rgba8,
+                image::ExtendedColorType::Rgb8,
             )
             .map_err(|e| Error::PdfRender {
                 page: page_num,
                 reason: format!("Failed to encode PNG: {e}"),
             })?;
 
+        span.record("bytes", png_data.len());
+        span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
         Ok(png_data)
     }
 
-    /// Render a page to WebP bytes (lossy, quality 85 - good balance of size and quality)
-    pub fn render_page_webp(&self, page_num: usize) -> Result<Vec<u8>> {
-        let img = self.render_page(page_num)?;
+    /// Render a page to lossy WebP bytes (quality 85) directly from RGB.
+    #[cfg(feature = "webp")]
+    pub fn render_page_webp(&self, page: PageIndex) -> Result<Vec<u8>> {
+        let page_index = self.doc.page_index(page.as_usize())?;
+        let page_num = page_index.as_usize();
+        let span = info_span!(
+            "render_page",
+            page = page_num,
+            scale = self.scale,
+            format = "webp",
+            bytes = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+        );
+        let _guard = span.enter();
+        let started = Instant::now();
 
-        // Use libwebp for lossy encoding (5-10x smaller than lossless).
-        let encoder = WebpEncoder::from_rgba(img.as_raw(), img.width(), img.height());
+        let img = self.render_page_rgb(page_index)?;
+        let encoder = WebpEncoder::from_rgb(img.as_raw(), img.width(), img.height());
         let webp_data = encoder
             .encode_simple(false, 85.0)
             .map_err(|e| Error::PdfRender {
                 page: page_num,
                 reason: format!("Failed to encode WebP: {e:?}"),
             })?;
+        let output = webp_data.to_vec();
 
-        Ok(webp_data.to_vec())
+        span.record("bytes", output.len());
+        span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+        Ok(output)
     }
 
     fn validated_page_size(&self, bounds: Rect, page_num: usize) -> Result<PageSize> {
@@ -232,15 +262,13 @@ impl<'a> PageRenderer<'a> {
 
         // Match MuPDF's fz_round_rect (1.22.2) so reported dimensions equal
         // the raster: it floors/ceils with a 0.001 epsilon, then intersects
-        // the result with fz_make_rect(-(1<<24), -(1<<24), (1<<24), (1<<24))
-        // — MuPDF clamps rounded coordinates to ±(1 << 24), its 8.24
-        // fixed-point raster range, not to the ±2^31 i32 bound.
+        // the result with ±(1 << 24), MuPDF's 8.24 fixed-point raster range.
         let left = (scaled[0] + 0.001).floor();
         let top = (scaled[1] + 0.001).floor();
         let right = (scaled[2] - 0.001).ceil();
         let bottom = (scaled[3] - 0.001).ceil();
-        let min = -16_777_216.0_f32; // -(1 << 24)
-        let max = 16_777_216.0_f32; // (1 << 24)
+        let min = -16_777_216.0_f32;
+        let max = 16_777_216.0_f32;
         if [left, top, right, bottom]
             .iter()
             .any(|&coordinate| coordinate < min || coordinate >= max)
@@ -307,9 +335,8 @@ impl<'a> PageRenderer<'a> {
     }
 }
 
-/// Convenience function to render a single page from bytes
-pub fn render_page_from_bytes(pdf_bytes: &[u8], page_num: usize, scale: f32) -> Result<Vec<u8>> {
+pub fn render_page_from_bytes(pdf_bytes: &[u8], page: PageIndex, scale: f32) -> Result<Vec<u8>> {
     let doc = PdfDocument::from_bytes(pdf_bytes.to_vec())?;
     let renderer = PageRenderer::with_scale(&doc, scale);
-    renderer.render_page_png(page_num)
+    renderer.render_page_png(page)
 }

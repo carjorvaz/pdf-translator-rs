@@ -69,8 +69,11 @@ fn main() {
     println!("Input PDF size: {} bytes", pdf_bytes.len());
 
     let source_doc = PdfDocument::from_bytes(pdf_bytes.clone()).expect("Failed to load PDF");
+    let page_index = source_doc
+        .page_index(page)
+        .expect("Page index out of bounds");
     let blocks = TextExtractor::new(&source_doc)
-        .extract_page_blocks(page)
+        .extract_page_blocks(page_index)
         .expect("Failed to extract page text");
     let title = blocks
         .iter()
@@ -191,13 +194,12 @@ fn main() {
     let overlay = PdfOverlay::new(OverlayOptions::default());
 
     let result = overlay
-        .apply_overlays(&pdf_bytes, page, &test_overlays)
+        .apply_overlays(&pdf_bytes, page_index, &test_overlays)
         .expect("Failed to apply overlays");
     fs::write(&output_path, &result).expect("Failed to write output");
     println!("Wrote output to: {}", output_path.display());
     println!("Output PDF size: {} bytes", result.len());
 
-    // Now examine the output
     let doc = lopdf::Document::load_mem(&result).expect("Failed to load output PDF");
     let pages = doc.get_pages();
     let first_page_id = pages.get(&1).expect("No first page");
@@ -208,7 +210,6 @@ fn main() {
     if let lopdf::Object::Dictionary(page_dict) = page_obj {
         println!("\nOutput PDF page structure:");
 
-        // Check Resources
         if let Ok(res) = page_dict.get(b"Resources") {
             if let lopdf::Object::Dictionary(res_dict) = res {
                 println!("Resources entries: {}", res_dict.len());
@@ -223,12 +224,10 @@ fn main() {
             }
         }
 
-        // Check Contents
         if let Ok(contents) = page_dict.get(b"Contents") {
             match contents {
                 lopdf::Object::Array(arr) => {
                     println!("\nContents array has {} entries", arr.len());
-                    // Show last content stream (our overlay)
                     if let Some(lopdf::Object::Reference(last_ref)) = arr.last() {
                         if let Ok(lopdf::Object::Stream(stream)) = doc.get_object(*last_ref) {
                             let content = stream

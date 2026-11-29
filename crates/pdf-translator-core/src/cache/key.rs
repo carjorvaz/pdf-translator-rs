@@ -1,6 +1,10 @@
-use crate::config::{Lang, TextColor, TranslatorCacheIdentity};
-use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
+
+use sha2::{Digest, Sha256};
+
+use crate::config::{Lang, NormalizedRgb, TextColor, TranslatorCacheIdentity};
+use crate::error::{Error, Result};
+use crate::pdf::PageIndex;
 
 const _: () = assert!(usize::BITS <= u64::BITS);
 
@@ -9,24 +13,21 @@ const fn usize_as_u64(value: usize) -> u64 {
     value as u64
 }
 
-/// Version salt folded into every rendered-page cache key.
+pub const CACHE_KEY_HEX_LEN: usize = 64;
+
+/// Version salt folded into every Layer-1 text-block translation cache key.
 ///
-/// The rendered-page cache stores page PDF/raster bytes whose visual output
-/// depends on the renderer (layout algorithm, bundled and optional fonts,
-/// overlay generation) as well as on the translated text content. Any change
-/// that can alter how a page renders — layout tweaks, font-pack content,
-/// overlay options, PDF library upgrades — MUST bump this constant; doing so
-/// invalidates every previously cached rendering so stale pages are never
-/// served from the disk cache after a rebuild.
+/// Any prompt or translation-contract change that alters block translations
+/// MUST bump this constant to invalidate cached block outputs.
+pub const BLOCK_CACHE_VERSION: &str = "v1";
+
+/// Version salt folded into every Layer-2 rendered-page cache key.
+///
+/// Rendered page bytes depend on layout, bundled/optional fonts, and overlay
+/// generation in addition to translated text. Any renderer change that can
+/// alter page output MUST bump this constant to invalidate cached renderings.
 pub const RENDER_CACHE_VERSION: &str = "v1";
 
-/// Format a SHA-256 digest as lowercase hex.
-///
-/// Mirrors the byte-wise `write!` loop used in font.rs: a
-/// `GenericArray<u8, U32>` implements neither `LowerHex` nor `UpperHex`,
-/// so the digest bytes are folded into a string one `{:02x}` at a time.
-/// Lowercase keeps keys stable for case-sensitive cache stores; the full
-/// 32-byte digest always yields 64 hex chars.
 fn digest_to_hex(digest: &[u8]) -> String {
     digest.iter().fold(
         String::with_capacity(digest.len() * 2),
@@ -37,74 +38,140 @@ fn digest_to_hex(digest: &[u8]) -> String {
     )
 }
 
-/// Cache key for translated PDF pages.
+pub fn is_valid_hex_key(key: &str) -> bool {
+    key.len() == CACHE_KEY_HEX_LEN
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn consume_field(context: &mut Sha256, value: &[u8]) {
+    context.update(usize_as_u64(value.len()).to_be_bytes());
+    context.update(value);
+}
+
+/// Validated Layer-1 text-block translation cache key guaranteed to be 64
+/// lowercase ASCII hexadecimal characters.
 ///
-/// Keys are opaque SHA-256 hashes of all relevant inputs, ensuring:
-/// - Same document + page + content + settings = same key
-/// - Any change to inputs produces a different key
-/// - Keys are fixed-length (64 hex chars) for consistent storage
-///
-/// `CacheKey::new` captures the translation content identity (document, page,
-/// text, translator, languages, color). The rendered-page builders
-/// (`from_page` / `from_page_with_render_identity`) additionally fold in
-/// `RENDER_CACHE_VERSION` and the active font-pack fingerprint, because the
-/// cached page bytes also depend on renderer behavior.
+/// Keyed strictly by `(BLOCK_CACHE_VERSION, source_text, source_lang,
+/// target_lang, translator_cache_identity)` so rendering changes (`text_color`,
+/// `font_packs`) and retries after partial failures reuse translated blocks
+/// without redundant LLM calls.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CacheKey {
+pub struct BlockTranslationKey {
     hash: String,
 }
 
-impl CacheKey {
+impl BlockTranslationKey {
     pub fn new(
-        doc_id: impl AsRef<str>,
-        page_num: usize,
-        text_content: &str,
-        translator: &TranslatorCacheIdentity,
+        source_text: &str,
         source_lang: &Lang,
         target_lang: &Lang,
-        text_color: TextColor,
+        translator: &TranslatorCacheIdentity,
     ) -> Self {
-        fn consume_field(context: &mut Sha256, value: &[u8]) {
-            context.update(usize_as_u64(value.len()).to_be_bytes());
-            context.update(value);
-        }
-
         let mut context = Sha256::new();
-        consume_field(&mut context, b"pdf-translator-cache-key-v5");
-        consume_field(&mut context, doc_id.as_ref().as_bytes());
-        context.update(usize_as_u64(page_num).to_be_bytes());
-        consume_field(&mut context, text_content.as_bytes());
+        consume_field(&mut context, b"pdf-translator-block-cache-key");
+        consume_field(&mut context, BLOCK_CACHE_VERSION.as_bytes());
+        consume_field(&mut context, source_text.as_bytes());
+        consume_field(&mut context, source_lang.as_str().as_bytes());
+        consume_field(&mut context, target_lang.as_str().as_bytes());
         consume_field(&mut context, translator.backend().as_bytes());
         consume_field(&mut context, translator.endpoint().as_bytes());
         consume_field(&mut context, translator.model().as_bytes());
-        consume_field(&mut context, source_lang.as_str().as_bytes());
-        consume_field(&mut context, target_lang.as_str().as_bytes());
-        context.update(text_color.r.to_bits().to_be_bytes());
-        context.update(text_color.g.to_bits().to_be_bytes());
-        context.update(text_color.b.to_bits().to_be_bytes());
 
         Self {
             hash: digest_to_hex(&context.finalize()),
         }
     }
 
-    /// Build a rendered-page cache key for a document rendered with only
-    /// bundled fonts (no optional font packs configured).
+    /// Validate a 64-character lowercase hexadecimal digest string as a block cache key.
+    pub fn try_from_hex(hex: impl Into<String>) -> Result<Self> {
+        let hash = hex.into();
+        if !is_valid_hex_key(&hash) {
+            return Err(Error::CacheKeyGeneration(
+                "Block cache key must be exactly 64 lowercase hexadecimal characters".to_string(),
+            ));
+        }
+        Ok(Self { hash })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.hash
+    }
+}
+
+impl std::fmt::Display for BlockTranslationKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.hash)
+    }
+}
+
+/// Content-only identity of a page translation.
+///
+/// Omits renderer version and optional font-pack identity; convert via
+/// [`RenderedPageKey::from_content_key`] before querying cache storage.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ContentKey {
+    hash: String,
+}
+
+impl ContentKey {
+    pub fn new(
+        doc_id: impl AsRef<str>,
+        page: PageIndex,
+        text_content: &str,
+        translator: &TranslatorCacheIdentity,
+        source_lang: &Lang,
+        target_lang: &Lang,
+        text_color: TextColor,
+    ) -> Self {
+        let color = NormalizedRgb::from(text_color);
+        let mut context = Sha256::new();
+        consume_field(&mut context, b"pdf-translator-cache-key-v5");
+        consume_field(&mut context, doc_id.as_ref().as_bytes());
+        context.update(usize_as_u64(page.as_usize()).to_be_bytes());
+        consume_field(&mut context, text_content.as_bytes());
+        consume_field(&mut context, translator.backend().as_bytes());
+        consume_field(&mut context, translator.endpoint().as_bytes());
+        consume_field(&mut context, translator.model().as_bytes());
+        consume_field(&mut context, source_lang.as_str().as_bytes());
+        consume_field(&mut context, target_lang.as_str().as_bytes());
+        context.update(color.r().to_bits().to_be_bytes());
+        context.update(color.g().to_bits().to_be_bytes());
+        context.update(color.b().to_bits().to_be_bytes());
+
+        Self {
+            hash: digest_to_hex(&context.finalize()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.hash
+    }
+}
+
+/// Validated rendered-page cache key guaranteed to be 64 lowercase ASCII hex
+/// characters and salted with [`RENDER_CACHE_VERSION`] plus active font-pack
+/// identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RenderedPageKey {
+    hash: String,
+}
+
+impl RenderedPageKey {
+    /// Build a rendered-page key for pages rendered with only bundled fonts.
     pub fn from_page(
         doc_hash: &str,
-        page_num: usize,
+        page: PageIndex,
         page_text: &str,
         translator: &TranslatorCacheIdentity,
         source_lang: &Lang,
         target_lang: &Lang,
         text_color: TextColor,
     ) -> Self {
-        // No optional font packs: the font identity is empty, and the
-        // bundled-font/layout side of the fingerprint is carried by
-        // RENDER_CACHE_VERSION.
         Self::from_page_with_render_identity(
             doc_hash,
-            page_num,
+            page,
             page_text,
             translator,
             source_lang,
@@ -114,21 +181,12 @@ impl CacheKey {
         )
     }
 
-    /// Build a rendered-page cache key: the content identity (`Self::new`)
-    /// salted with `RENDER_CACHE_VERSION` and partitioned by the active
-    /// font packs.
-    ///
-    /// `render_identity` is the 32-byte SHA-256 fingerprint the font registry
-    /// computes once at startup over every configured pack's spec name and
-    /// file bytes (see `FontRegistry::render_identity`), so even an in-place
-    /// font-file replacement changes the key; content addressing makes the
-    /// filesystem path itself irrelevant. Documents rendered with only
-    /// bundled fonts pass an empty slice — bundled font changes are covered
-    /// by `RENDER_CACHE_VERSION`.
-    #[allow(clippy::too_many_arguments)] // Mirrors the established page-key inputs plus font identity.
+    /// Build a rendered-page key folded with [`RENDER_CACHE_VERSION`] and the
+    /// active optional font-pack digest.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_page_with_render_identity(
         doc_hash: &str,
-        page_num: usize,
+        page: PageIndex,
         page_text: &str,
         translator: &TranslatorCacheIdentity,
         source_lang: &Lang,
@@ -136,28 +194,21 @@ impl CacheKey {
         text_color: TextColor,
         render_identity: &[u8],
     ) -> Self {
-        Self::with_render_version(
-            &Self::new(
-                doc_hash,
-                page_num,
-                page_text,
-                translator,
-                source_lang,
-                target_lang,
-                text_color,
-            ),
-            render_identity,
-        )
+        let content = ContentKey::new(
+            doc_hash,
+            page,
+            page_text,
+            translator,
+            source_lang,
+            target_lang,
+            text_color,
+        );
+        Self::from_content_key(&content, render_identity)
     }
 
-    /// Fold `RENDER_CACHE_VERSION` and the font-pack identity into a plain
-    /// content key to produce the rendered-page cache key.
-    ///
-    /// The plain content key is deliberately never used for rendered-page
-    /// caching: the cached page bytes also depend on renderer behavior
-    /// (layout, fonts, overlay generation), which only the version salt
-    /// captures.
-    fn with_render_version(base: &Self, render_identity: &[u8]) -> Self {
+    /// Derive a rendered-page key from a [`ContentKey`] and optional font-pack
+    /// fingerprint.
+    pub fn from_content_key(base: &ContentKey, render_identity: &[u8]) -> Self {
         let mut context = Sha256::new();
         context.update(b"pdf-translator-render-cache-key");
         context.update(usize_as_u64(RENDER_CACHE_VERSION.len()).to_be_bytes());
@@ -171,162 +222,24 @@ impl CacheKey {
         }
     }
 
+    /// Validate a 64-character lowercase hexadecimal digest string as a cache key.
+    pub fn try_from_hex(hex: impl Into<String>) -> Result<Self> {
+        let hash = hex.into();
+        if !is_valid_hex_key(&hash) {
+            return Err(Error::CacheKeyGeneration(
+                "Cache key must be exactly 64 lowercase hexadecimal characters".to_string(),
+            ));
+        }
+        Ok(Self { hash })
+    }
+
     pub fn as_str(&self) -> &str {
         &self.hash
     }
 }
 
-impl std::fmt::Display for CacheKey {
+impl std::fmt::Display for RenderedPageKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Just output the hash - no need for human-readable format
-        // since cache keys are opaque identifiers
         write!(f, "{}", self.hash)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const BLACK: TextColor = TextColor::new(0.0, 0.0, 0.0);
-
-    fn key(doc: &str, page: usize, text: &str, translator: &str, src: &str, tgt: &str) -> CacheKey {
-        let identity = TranslatorCacheIdentity::new(translator, "https://example.test/v1", "model");
-        CacheKey::new(
-            doc,
-            page,
-            text,
-            &identity,
-            &Lang::new(src),
-            &Lang::new(tgt),
-            BLACK,
-        )
-    }
-
-    #[test]
-    fn test_cache_key_is_fixed_length_hash() {
-        let k = key("doc123", 5, "Hello world", "Google", "fr", "zh-CN");
-        assert_eq!(k.to_string().len(), 64);
-        assert!(k.to_string().chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn test_cache_key_differs_by_content() {
-        assert_ne!(
-            key("doc", 0, "Hello", "Google", "fr", "en"),
-            key("doc", 0, "World", "Google", "fr", "en")
-        );
-    }
-
-    #[test]
-    fn test_cache_key_differs_by_page() {
-        assert_ne!(
-            key("doc", 0, "Hello", "Google", "fr", "en"),
-            key("doc", 1, "Hello", "Google", "fr", "en")
-        );
-    }
-
-    #[test]
-    fn test_cache_key_differs_by_translator() {
-        assert_ne!(
-            key("doc", 0, "Hello", "Google", "fr", "en"),
-            key("doc", 0, "Hello", "OpenAI", "fr", "en")
-        );
-    }
-
-    #[test]
-    fn test_cache_key_differs_by_language() {
-        assert_ne!(
-            key("doc", 0, "Hello", "Google", "fr", "en"),
-            key("doc", 0, "Hello", "Google", "fr", "zh-CN")
-        );
-    }
-
-    #[test]
-    fn test_cache_key_differs_by_source_language() {
-        assert_ne!(
-            key("doc", 0, "Hello", "Google", "fr", "en"),
-            key("doc", 0, "Hello", "Google", "auto", "en")
-        );
-    }
-
-    #[test]
-    fn test_cache_key_differs_by_color() {
-        let identity = TranslatorCacheIdentity::new("OpenAI", "https://example.test/v1", "model");
-        let k1 = CacheKey::new(
-            "doc",
-            0,
-            "Hello",
-            &identity,
-            &Lang::new("fr"),
-            &Lang::new("en"),
-            BLACK,
-        );
-        let k2 = CacheKey::new(
-            "doc",
-            0,
-            "Hello",
-            &identity,
-            &Lang::new("fr"),
-            &Lang::new("en"),
-            TextColor::new(0.8, 0.0, 0.0),
-        );
-        assert_ne!(k1, k2);
-    }
-
-    #[test]
-    fn test_cache_key_same_inputs_same_key() {
-        assert_eq!(
-            key("doc", 0, "Hello", "Google", "fr", "en"),
-            key("doc", 0, "Hello", "Google", "fr", "en")
-        );
-    }
-
-    #[test]
-    fn test_cache_key_distinguishes_translator_identity_case() {
-        assert_ne!(
-            key("doc", 0, "Hello", "Google", "fr", "en"),
-            key("doc", 0, "Hello", "GOOGLE", "fr", "en")
-        );
-    }
-    #[test]
-    fn rendered_page_keys_fold_in_the_render_version_salt() {
-        let identity = TranslatorCacheIdentity::new("OpenAI", "https://example.test/v1", "model");
-        let plain = key("doc", 0, "Hello", "OpenAI", "fr", "en");
-        let rendered = CacheKey::from_page(
-            "doc",
-            0,
-            "Hello",
-            &identity,
-            &Lang::new("fr"),
-            &Lang::new("en"),
-            BLACK,
-        );
-        // A rendered-page key must never equal the plain content key: the
-        // render-version salt is what makes stale renderings unservable
-        // after a layout/font change.
-        assert_ne!(rendered, plain);
-    }
-    #[test]
-    fn rendered_cache_key_is_partitioned_by_optional_font_content() {
-        let identity = TranslatorCacheIdentity::new("OpenAI", "https://example.test/v1", "model");
-        let make = |font: &[u8]| {
-            CacheKey::from_page_with_render_identity(
-                "doc",
-                0,
-                "Hello",
-                &identity,
-                &Lang::new("fr"),
-                &Lang::new("en"),
-                BLACK,
-                font,
-            )
-        };
-        assert_eq!(make(b"font-a"), make(b"font-a"));
-        assert_ne!(make(b"font-a"), make(b"font-b"));
-        assert_ne!(
-            make(b"font-a"),
-            key("doc", 0, "Hello", "OpenAI", "fr", "en")
-        );
     }
 }

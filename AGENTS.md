@@ -1,0 +1,61 @@
+# AGENTS.md
+
+Workspace for `pdf-translator-rs` (Rust 2024, Nix-pinned dependencies, colocated Git + Jujutsu `.jj/`).
+
+## Layout
+
+- `crates/pdf-translator-core/`: PDF extraction, geometry, layout/shaping, embedded Noto fonts, TrueType subsetting, overlay generation, caching, OpenAI-compatible translator.
+- `crates/pdf-translator-cli/`: `pdf-translate` batch CLI binary.
+- `crates/pdf-translator-web/`: `pdf-translator-web` Axum + HTMX/Askama web server (`templates/`, `static/`).
+- `scripts/verify`: Nix-backed verification & hillclimbing runner (`--quick`, `--bench`, `--bench-json`). `scripts/visual-regression`: visual golden verify/update. `scripts/fable-regression`: opt-in archive.org scan regression.
+
+## Hard Rules
+
+- **No agent-written unit tests**: Do NOT add `#[cfg(test)]` modules or micro unit tests inside `src/`. Put verification in:
+  - Deterministic Simulation Tests (`crates/*/tests/dst_*.rs`)
+  - Poppler differential tests (`crates/pdf-translator-core/tests/differential_poppler.rs`)
+  - Behavior/integration and visual regression suites (`crates/*/tests/integration.rs`, `crates/pdf-translator-core/tests/visual_regression.rs`, `crates/pdf-translator-cli/tests/*.rs`)
+  - Measurable benchmarks (`crates/pdf-translator-core/benches/pipeline.rs`)
+- **No `.skills/` or `docs/` directories**: Keep agent rules here and user docs in `README.md`.
+- **No filler comments**: Never write section banners (`// ===`), paraphrase comments, or PR/fix labels. Encode invariants in types; comment only non-obvious safety, PDF-spec, or ordering invariants that types cannot express.
+- **Type-encoded state machines**: Replace ad-hoc booleans, `Option` pairs, raw unchecked strings/floats, and runtime-checked state combos with Rust types so invalid states are unrepresentable at compile time.
+- **Lock-free concurrency**: Never hold a `Mutex`/`RwLock` guard across `.await` or coordinate shared mutable state with ad-hoc locks; use Tokio actors with typed message channels and explicit ownership.
+- **Parallelize independent async work**: Use `tokio::join!` and bounded `futures::stream::buffer_unordered` instead of sequential `.await` loops.
+- **TigerStyle discipline**: Enforce explicit upper bounds on every allocation, queue, retry, cache, and file size; assert invariants explicitly; never fall back silently in ways that return corrupted output or poison caches.
+- **Fonts, caching & observability**: Subset embedded TrueType `FontFile2` streams to used glyphs (respecting `OS/2 fsType` no-subsetting bit, with `ABCDEF+` prefixes and Poppler/MuPDF parity); preserve non-poisoning page- and block-level translation caching; keep structured `tracing` spans with optional OTLP export activated only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+
+## Build & Verification Environment
+
+Host PATH has `nix` only (no host `cargo`/`rustc`). Run all Rust and PDF tools through `nix develop --command ...` (non-interactive stdout is quiet; the welcome banner prints only in an interactive TTY).
+
+Single verification & hillclimbing entry point (runs static hard-rule checks, `fmt`, `clippy`, `doc`, `test`, and flake/silent-devShell checks with low-disk Cargo env; set `VERIFY_OFFLINE=1` or `--offline` when offline):
+
+```bash
+./scripts/verify               # full gate required before finishing changes
+./scripts/verify --quick       # tight loop: static checks, fmt, clippy, test
+./scripts/verify --bench       # full gate + pipeline benchmark table
+./scripts/verify --bench-json  # full gate + JSON benchmark metrics for hillclimbing
+```
+
+Low-disk / fast-loop prefix for ad-hoc Cargo commands (avoids debuginfo and incremental cache bloat):
+
+```bash
+nix develop --command env \
+  CARGO_PROFILE_DEV_DEBUG=0 \
+  CARGO_PROFILE_TEST_DEBUG=0 \
+  CARGO_INCREMENTAL=0 \
+  cargo <subcommand>
+```
+
+- Workspace lints (`Cargo.toml`) enforce `unsafe_code = "deny"`, `correctness = "deny"`, `pedantic`/`nursery`/`cargo`, and `unwrap_used`/`expect_used`/`panic`/`print_stdout`/`print_stderr` across `--all-targets`. Handle errors explicitly in production code; keep any test-only `#![allow(...)]` scoped tightly to integration/DST test binaries.
+- `nix flake check` runs packages (`doCheck = false`), `fmt`, `clippy`, `doc`, and `test` (plus Linux-only `nixos-service`); avoid it on low-disk hosts where `/nix/store` space is constrained.
+- Poppler differential oracles are bundled in `devShell`: `pdfinfo`, `pdffonts`, `pdftoppm`, `pdftotext`. Run them via `nix develop --command` instead of guessing PDF structure, font deduplication, text extraction, or raster output.
+- VCS is colocated Git + Jujutsu (`.git/` + `.jj/`). Concurrent workers sharing a worktree must not run `git add`, `git commit`, `git mv`, or `jj` write commands simultaneously.
+
+## Visual Regression Contract
+
+- Harness: `crates/pdf-translator-core/tests/visual_regression.rs` + checked-in goldens in `crates/pdf-translator-core/tests/fixtures/visual/` (`overlay-metrics.json`, `overlay-page-{0..3}.png`).
+- Synthetic 4-page PDF is generated in memory (non-zero `CropBox`, `Rotate` 0/90/180/270, explicit sRGB fills, dark vector source marks + vertical/horizontal neighbor marks, uniform tan and checkerboard illustration backgrounds). All measured text comes from bundled Noto Serif — never host fonts.
+- Fixed 144 DPI (2 px/pt) via pinned MuPDF. Tolerances: <=4 per RGBA channel, <=0.1% changed pixels per page, <=0.5% per expanded overlay region (+10 pt margin), +/-2 px ink bounds, +/-2% ink pixel count.
+- Invariants: covers must remove source dark marks completely, preserve adjacent vertical/horizontal neighbor marks, preserve uniform tan backgrounds, and fall back to white over high-variance illustrations.
+- Run `./scripts/visual-regression` (compare-only). For intentional, visually reviewed layout changes, run `./scripts/visual-regression --update`, inspect PNG and JSON diffs, then rerun compare-only. Never update goldens just to make a failure disappear.

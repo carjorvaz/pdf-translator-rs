@@ -191,18 +191,21 @@ fn translation_overlay_visual_regression() {
                 source_line_structure: SourceLineStructure::Visual,
             })
             .collect::<Vec<_>>();
+        let page_index = source_document
+            .page_index(page_num)
+            .expect("synthetic page index should be valid");
         let output = PdfOverlay::new(OverlayOptions {
             text_color: TextColor::blue(),
             ..OverlayOptions::default()
         })
-        .apply_overlays(&fixture, page_num, &overlays)
+        .apply_overlays(&fixture, page_index, &overlays)
         .expect("synthetic overlay should render");
         let output = PdfDocument::from_bytes(output).expect("overlay PDF should reopen");
         let image = PageRenderer::with_scale(&output, SCALE)
-            .render_page(0)
+            .render_page(output.page_index(0).expect("overlay page 0 should exist"))
             .expect("MuPDF should rasterize overlay");
         let source_image = PageRenderer::with_scale(&source_document, SCALE)
-            .render_page(page_num)
+            .render_page(page_index)
             .expect("MuPDF should rasterize synthetic source");
         assert_source_masking(page_num, page_spec, &source_image, &image);
 

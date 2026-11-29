@@ -43,16 +43,16 @@
                 hx-swap="outerHTML"
                 hx-sync="#app:replace"
                 hx-push-url="/view/{{ session_id }}/{{ page + 1 }}?mode=both"
-                aria-pressed="{% if !view_translated_only %}true{% else %}false{% endif %}"
-                class="{% if !view_translated_only %}active{% endif %}">Both</button>
+                aria-pressed="{% if !self.view_mode.is_translated_only() %}true{% else %}false{% endif %}"
+                class="{% if !self.view_mode.is_translated_only() %}active{% endif %}">Both</button>
         <button type="button"
                 hx-post="/api/view-mode/{{ session_id }}/{{ page + 1 }}/translated"
                 hx-target="#viewer"
                 hx-swap="outerHTML"
                 hx-sync="#app:replace"
                 hx-push-url="/view/{{ session_id }}/{{ page + 1 }}?mode=translated"
-                aria-pressed="{% if view_translated_only %}true{% else %}false{% endif %}"
-                class="{% if view_translated_only %}active{% endif %}">Translated</button>
+                aria-pressed="{% if self.view_mode.is_translated_only() %}true{% else %}false{% endif %}"
+                class="{% if self.view_mode.is_translated_only() %}active{% endif %}">Translated</button>
     </div>
 
     {% include "partials/pagination.html" %}
@@ -61,7 +61,7 @@
         <input type="checkbox"
                hx-post="/api/auto-translate/{{ session_id }}"
                hx-swap="none"
-               {% if auto_translate %}checked{% endif %}>
+               {% if self.auto_translate.is_enabled() %}checked{% endif %}>
         <span>Auto-translate</span>
     </label>
 
@@ -72,10 +72,10 @@
             hx-indicator="#panel-loading"
             hx-disabled-elt="#translate-btn, #translate-all-btn"
             hx-sync="#app:abort"
-            {% if is_translated %}hx-vals='{"force": "1"}'{% endif %}
+            {% if self.is_translated() %}hx-vals='{"force": "1"}'{% endif %}
             _="on htmx:beforeRequest add .loading to me on htmx:afterRequest remove .loading from me"
-            class="btn btn-action {% if is_translated %}btn-secondary{% else %}btn-primary{% endif %}">
-        <span class="btn-text">{% if is_translated %}Re-translate{% else %}Translate{% endif %}</span>
+            class="btn btn-action {% if self.is_translated() %}btn-secondary{% else %}btn-primary{% endif %}">
+        <span class="btn-text">{% if self.is_translated() %}Re-translate{% else %}Translate{% endif %}</span>
         <span class="btn-text-loading">Translating<span class="spinner"></span></span>
     </button>
     <button type="button" id="translate-all-btn"
@@ -90,7 +90,7 @@
         <span class="btn-text">Translate All</span>
         <span class="btn-text-loading">Starting<span class="spinner"></span></span>
     </button>
-    {% if has_translations %}
+    {% if self.has_translations() %}
     <a id="download-btn" href="/api/download/{{ session_id }}" hx-boost="false" class="btn btn-success btn-action">Download</a>
     {% else %}
     <span id="download-btn" class="btn btn-success btn-action disabled" aria-disabled="true">Download</span>

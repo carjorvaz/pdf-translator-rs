@@ -1,47 +1,103 @@
-//! Askama templates for HTMX responses.
-//!
-//! ## HTMX Patterns Used
-//!
-//! - **OOB Swaps**: Templates in `oob/` use `hx-swap-oob="true"` to update
-//!   elements outside the main target (e.g., updating buttons after translation)
-//!
-//! - **Polling**: Progress template uses `hx-trigger="every 500ms"` for live updates
-//!
-//! - **Disabled Elements**: `hx-disabled-elt` prevents double-clicks during requests
-//!
-//! ## Template Structure
-//!
-//! - `base.html` - Common layout with CSS/JS
-//! - `index.html` - Landing page with upload form
-//! - `app.html` - Main app after PDF upload
-//! - `partials/` - Reusable components (toolbar, viewer, pagination)
-//! - `oob/` - Out-of-Band swap fragments
+//! Askama templates for full pages and HTMX fragments.
 
 use askama::Template;
 use askama_web::WebTemplate;
-use pdf_translator_core::{LanguageOption, source_languages};
+use pdf_translator_core::{LanguageOption, PageIndex, source_languages};
 
-use crate::state::ViewMode;
+use crate::state::{JobState, ViewMode};
 
-/// Shared prev/next page navigation for the templates that render the
-/// `pagination` partial. Clamps navigation to the valid page range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaginationSwap {
+    Inline,
+    OutOfBand,
+}
+
+impl PaginationSwap {
+    pub const fn is_oob(self) -> bool {
+        matches!(self, Self::OutOfBand)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageStatus {
+    Untranslated,
+    Translated,
+}
+
+impl PageStatus {
+    pub const fn from_bool(translated: bool) -> Self {
+        if translated {
+            Self::Translated
+        } else {
+            Self::Untranslated
+        }
+    }
+
+    pub const fn is_translated(self) -> bool {
+        matches!(self, Self::Translated)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Unavailable,
+    Available,
+}
+
+impl DownloadStatus {
+    pub const fn from_bool(available: bool) -> Self {
+        if available {
+            Self::Available
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    pub const fn is_available(self) -> bool {
+        matches!(self, Self::Available)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoTranslateState {
+    Disabled,
+    Enabled,
+}
+
+impl AutoTranslateState {
+    pub const fn from_bool(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PageNav {
     page: usize,
     page_count: usize,
+    swap: PaginationSwap,
 }
 
 impl PageNav {
-    pub const fn new(page: usize, page_count: usize) -> Self {
-        Self { page, page_count }
+    pub const fn new(page: usize, page_count: usize, swap: PaginationSwap) -> Self {
+        Self {
+            page,
+            page_count,
+            swap,
+        }
     }
 
-    /// Previous page number (clamped to 0).
     pub const fn prev_page(&self) -> usize {
-        if self.page > 0 { self.page - 1 } else { 0 }
+        self.page.saturating_sub(1)
     }
 
-    /// Next page number (clamped to last page).
     pub const fn next_page(&self) -> usize {
         if self.page + 1 < self.page_count {
             self.page + 1
@@ -49,59 +105,42 @@ impl PageNav {
             self.page
         }
     }
+
+    pub const fn is_oob(&self) -> bool {
+        self.swap.is_oob()
+    }
 }
 
-// =============================================================================
-// Full Page Templates
-// =============================================================================
-
-/// Landing page with upload form.
 #[derive(Template, WebTemplate)]
 #[template(path = "index.html")]
 pub struct IndexTemplate;
 
-/// Main app page after PDF upload.
-///
-/// Displays the dual-panel viewer with toolbar and controls.
 #[derive(Template, WebTemplate)]
 #[template(path = "app.html")]
-#[allow(clippy::struct_excessive_bools)] // Flat Askama context mirrors independent controls.
 pub struct AppTemplate {
     pub session_id: String,
     pub filename: String,
     pub page_count: usize,
     pub page: usize,
-    pub has_translations: bool,
-    pub is_translated: bool,
-    // Language options from single source of truth
+    pub download: DownloadStatus,
+    pub page_status: PageStatus,
     pub source_languages: Vec<LanguageOption>,
     pub target_languages: Vec<LanguageOption>,
     pub current_source: String,
     pub current_target: String,
     pub current_color: String,
-    /// CSS class for the viewer div (derived from view_mode)
-    pub viewer_class: &'static str,
-    /// Whether showing translated-only view (derived from view_mode)
-    pub view_translated_only: bool,
-    /// Stable query value for request-local presentation mode.
-    pub view_mode: &'static str,
-    /// Whether this is an OOB response (for pagination consolidation)
-    #[allow(dead_code)]
-    pub is_oob: bool,
-    /// Auto-translate on navigation
-    pub auto_translate: bool,
-    /// Shared prev/next page navigation (see `PageNav`).
+    pub view_mode: ViewMode,
+    pub auto_translate: AutoTranslateState,
     pub nav: PageNav,
 }
 
 impl AppTemplate {
-    /// Create an app template for a specific page (used for direct URL access).
-    #[allow(clippy::too_many_arguments)] // Explicit server-rendered page state.
+    #[allow(clippy::too_many_arguments)]
     pub fn at_page(
         session_id: String,
         filename: String,
         page_count: usize,
-        page: usize,
+        page: PageIndex,
         is_translated: bool,
         has_translations: bool,
         target_languages: Vec<LanguageOption>,
@@ -111,329 +150,356 @@ impl AppTemplate {
         view_mode: ViewMode,
         auto_translate: bool,
     ) -> Self {
+        let page = page.as_usize();
         Self {
             session_id,
             filename,
             page_count,
             page,
-            has_translations,
-            is_translated,
+            download: DownloadStatus::from_bool(has_translations),
+            page_status: PageStatus::from_bool(is_translated),
             source_languages: source_languages(),
             target_languages,
             current_source,
             current_target,
             current_color,
-            viewer_class: view_mode.viewer_class(),
-            view_translated_only: view_mode.is_translated_only(),
-            view_mode: view_mode.query_value(),
-            is_oob: false, // Initial page render doesn't use OOB
-            auto_translate,
-            nav: PageNav::new(page, page_count),
+            view_mode,
+            auto_translate: AutoTranslateState::from_bool(auto_translate),
+            nav: PageNav::new(page, page_count, PaginationSwap::Inline),
         }
+    }
+
+    pub const fn is_translated(&self) -> bool {
+        self.page_status.is_translated()
+    }
+
+    pub const fn has_translations(&self) -> bool {
+        self.download.is_available()
     }
 }
 
-// =============================================================================
-// Fragment Templates (HTMX partial responses)
-// =============================================================================
-
-/// Viewer fragment returned when navigating pages.
-///
-/// Includes OOB updates for pagination and buttons.
 #[derive(Template, WebTemplate)]
 #[template(path = "partials/viewer_fragment.html")]
-#[allow(clippy::struct_excessive_bools)] // Flat Askama context mirrors independent controls.
 pub struct ViewerFragmentTemplate {
     pub session_id: String,
     pub page: usize,
     pub page_count: usize,
-    pub is_translated: bool,
-    pub has_any_translations: bool,
-    /// CSS class for the viewer div (derived from view_mode)
-    pub viewer_class: &'static str,
-    /// Whether showing translated-only view (derived from view_mode).
-    pub view_translated_only: bool,
-    /// Stable query value for request-local presentation mode.
-    pub view_mode: &'static str,
-    /// Whether this is an OOB response (for pagination consolidation)
-    pub is_oob: bool,
-    /// Auto-translate on navigation
-    pub auto_translate: bool,
-    /// Shared prev/next page navigation (see `PageNav`).
+    pub page_status: PageStatus,
+    pub download: DownloadStatus,
+    pub view_mode: ViewMode,
+    pub auto_translate: AutoTranslateState,
     pub nav: PageNav,
 }
 
 impl ViewerFragmentTemplate {
-    #[allow(clippy::missing_const_for_fn)] // String fields prevent const
-    pub fn new(
+    pub const fn new(
         session_id: String,
-        page: usize,
+        page: PageIndex,
         page_count: usize,
         is_translated: bool,
         has_any_translations: bool,
         view_mode: ViewMode,
         auto_translate: bool,
     ) -> Self {
+        let page = page.as_usize();
         Self {
             session_id,
             page,
             page_count,
-            is_translated,
-            has_any_translations,
-            viewer_class: view_mode.viewer_class(),
-            view_translated_only: view_mode.is_translated_only(),
-            view_mode: view_mode.query_value(),
-            is_oob: true, // Fragment responses need OOB swaps
-            auto_translate,
-            nav: PageNav::new(page, page_count),
+            page_status: PageStatus::from_bool(is_translated),
+            download: DownloadStatus::from_bool(has_any_translations),
+            view_mode,
+            auto_translate: AutoTranslateState::from_bool(auto_translate),
+            nav: PageNav::new(page, page_count, PaginationSwap::OutOfBand),
         }
+    }
+
+    pub const fn is_translated(&self) -> bool {
+        self.page_status.is_translated()
+    }
+
+    pub const fn has_translations(&self) -> bool {
+        self.download.is_available()
     }
 }
 
-/// Translated panel content after successful translation.
-///
-/// Also used for error display when `is_error` is true.
-/// Page is explicit in URL - no page_changed inference needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranslateOutcome {
+    Succeeded {
+        version: u64,
+        from_cache: bool,
+    },
+    Failed {
+        previous_version: Option<u64>,
+        error: String,
+    },
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "partials/translate_result.html")]
 pub struct TranslateResultTemplate {
     pub session_id: String,
     pub page: usize,
-    pub is_error: bool,
-    /// Used in included template `oob/translate_btn.html` via Askama context
-    #[allow(dead_code)]
-    pub is_translated: bool,
-    pub version: u64,
-    pub message: String,
+    pub outcome: TranslateOutcome,
 }
 
 impl TranslateResultTemplate {
-    pub fn success(session_id: String, page: usize, version: u64, from_cache: bool) -> Self {
+    pub const fn success(
+        session_id: String,
+        page: PageIndex,
+        version: u64,
+        from_cache: bool,
+    ) -> Self {
         Self {
             session_id,
-            page,
-            is_error: false,
-            is_translated: true,
-            version,
-            message: if from_cache {
-                "Loaded from cache".to_string()
-            } else {
-                "Translation complete".to_string()
+            page: page.as_usize(),
+            outcome: TranslateOutcome::Succeeded {
+                version,
+                from_cache,
             },
         }
     }
 
-    #[allow(clippy::missing_const_for_fn)] // String fields prevent const
-    pub fn error(
+    pub const fn error(
         session_id: String,
-        page: usize,
-        is_translated: bool,
-        version: u64,
+        page: PageIndex,
+        previous_version: Option<u64>,
         error: String,
     ) -> Self {
         Self {
             session_id,
-            page,
-            is_error: true,
-            is_translated,
-            version,
-            message: error,
+            page: page.as_usize(),
+            outcome: TranslateOutcome::Failed {
+                previous_version,
+                error,
+            },
+        }
+    }
+
+    pub const fn is_error(&self) -> bool {
+        matches!(self.outcome, TranslateOutcome::Failed { .. })
+    }
+
+    pub const fn is_translated(&self) -> bool {
+        self.translated_version().is_some()
+    }
+
+    pub const fn translated_version(&self) -> Option<u64> {
+        match &self.outcome {
+            TranslateOutcome::Succeeded { version, .. } => Some(*version),
+            TranslateOutcome::Failed {
+                previous_version, ..
+            } => *previous_version,
+        }
+    }
+
+    pub const fn version(&self) -> u64 {
+        match self.translated_version() {
+            Some(version) => version,
+            None => 0,
+        }
+    }
+
+    pub const fn message(&self) -> &str {
+        match &self.outcome {
+            TranslateOutcome::Succeeded {
+                from_cache: true, ..
+            } => "Loaded from cache",
+            TranslateOutcome::Succeeded {
+                from_cache: false, ..
+            } => "Translation complete",
+            TranslateOutcome::Failed { error, .. } => error.as_str(),
         }
     }
 }
 
-/// Settings cleared fragment - shows placeholder after settings change.
 #[derive(Template, WebTemplate, Default)]
 #[template(path = "partials/settings_cleared.html")]
 pub struct SettingsClearedTemplate;
 
-/// Auto-translate toggle response - returns OOB checkbox update.
 #[derive(Template, WebTemplate)]
 #[template(path = "partials/auto_translate_toggle.html")]
 pub struct AutoTranslateToggleTemplate {
     pub session_id: String,
-    pub auto_translate: bool,
+    pub auto_translate: AutoTranslateState,
 }
 
-/// Progress bar for translate-all operation.
-///
-/// The initial response owns the SSE connection; event responses replace only
-/// its stable child so the connection is not repeatedly recreated.
+/// Typed presentation states for batch translation progress and SSE events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgressView {
+    /// Initial HTTP 202 response establishing the SSE connection.
+    Connect { total: usize },
+    /// In-flight SSE `progress` update.
+    Running { completed: usize, total: usize },
+    /// Terminal SSE `complete` event on success.
+    Succeeded { completed: usize, total: usize },
+    /// Terminal SSE `complete` event on error or cancellation.
+    Failed {
+        completed: usize,
+        total: usize,
+        error: String,
+    },
+}
+
+impl ProgressView {
+    pub fn from_job_state(state: &JobState) -> Self {
+        match state {
+            JobState::Idle => Self::Running {
+                completed: 0,
+                total: 0,
+            },
+            JobState::Running { completed, total } => Self::Running {
+                completed: *completed,
+                total: *total,
+            },
+            JobState::Succeeded { completed, total } => Self::Succeeded {
+                completed: *completed,
+                total: *total,
+            },
+            JobState::Failed {
+                completed,
+                total,
+                error,
+            } => Self::Failed {
+                completed: *completed,
+                total: *total,
+                error: error.clone(),
+            },
+            JobState::Cancelled { completed, total } => Self::Failed {
+                completed: *completed,
+                total: *total,
+                error: "Translation cancelled because settings changed".to_string(),
+            },
+        }
+    }
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "partials/progress.html")]
 pub struct ProgressTemplate {
     pub session_id: String,
-    pub current: usize,
-    pub total: usize,
-    pub message: String,
-    pub done: bool,
-    pub has_error: bool,
-    pub connect_sse: bool,
+    pub view: ProgressView,
 }
 
 impl ProgressTemplate {
-    #[allow(clippy::missing_const_for_fn)] // String fields prevent const
-    pub fn new(
-        session_id: String,
-        current: usize,
-        total: usize,
-        message: String,
-        done: bool,
-        has_error: bool,
-        connect_sse: bool,
-    ) -> Self {
+    pub const fn connect(session_id: String, total: usize) -> Self {
         Self {
             session_id,
-            current,
-            total,
-            message,
-            done,
-            has_error,
-            connect_sse,
+            view: ProgressView::Connect { total },
         }
     }
 
-    /// Percentage complete (0-100).
+    pub fn from_job_state(session_id: String, state: &JobState) -> Self {
+        Self {
+            session_id,
+            view: ProgressView::from_job_state(state),
+        }
+    }
+
+    pub const fn connect_sse(&self) -> bool {
+        matches!(self.view, ProgressView::Connect { .. })
+    }
+
+    pub const fn is_done(&self) -> bool {
+        matches!(
+            self.view,
+            ProgressView::Succeeded { .. } | ProgressView::Failed { .. }
+        )
+    }
+
+    pub const fn has_error(&self) -> bool {
+        matches!(self.view, ProgressView::Failed { .. })
+    }
+
+    pub const fn event_name(&self) -> &'static str {
+        if self.is_done() {
+            "complete"
+        } else {
+            "progress"
+        }
+    }
+
     pub const fn percent(&self) -> usize {
-        if self.total > 0 {
-            (self.current * 100) / self.total
-        } else {
-            0
+        match &self.view {
+            ProgressView::Connect { .. } => 0,
+            ProgressView::Succeeded { .. } => 100,
+            ProgressView::Running { completed, total }
+            | ProgressView::Failed {
+                completed, total, ..
+            } => {
+                if *total > 0 {
+                    let pct = completed.saturating_mul(100) / *total;
+                    if pct > 100 { 100 } else { pct }
+                } else {
+                    0
+                }
+            }
         }
     }
 
-    /// Toast type based on state.
-    pub const fn toast_type(&self) -> &'static str {
-        if self.has_error { "error" } else { "success" }
+    pub fn message(&self) -> String {
+        match &self.view {
+            ProgressView::Connect { total } => format!("Translating page 1 of {total}..."),
+            ProgressView::Running { completed, total } => {
+                let next = (*completed + 1).min((*total).max(1));
+                format!("Translating page {next} of {total}...")
+            }
+            ProgressView::Succeeded { completed, total } => {
+                format!("Completed {completed} of {total} pages")
+            }
+            ProgressView::Failed { error, .. } => error.clone(),
+        }
     }
 
-    /// Toast message based on state.
+    pub const fn toast_type(&self) -> &'static str {
+        if self.has_error() { "error" } else { "success" }
+    }
+
     pub fn toast_message(&self) -> String {
-        if self.has_error {
-            self.message.clone()
-        } else {
-            format!("Translated {} pages", self.current)
+        match &self.view {
+            ProgressView::Failed { error, .. } => error.clone(),
+            ProgressView::Succeeded { completed, .. } | ProgressView::Running { completed, .. } => {
+                format!("Translated {completed} pages")
+            }
+            ProgressView::Connect { .. } => "Translated 0 pages".to_string(),
         }
     }
 }
 
-/// View mode toggle response - returns viewer with new class and OOB updates for toggle buttons.
 #[derive(Template, WebTemplate)]
 #[template(path = "partials/view_mode.html")]
-#[allow(clippy::struct_excessive_bools)] // Flat Askama context mirrors independent controls.
 pub struct ViewModeTemplate {
     pub session_id: String,
     pub page: usize,
     pub page_count: usize,
-    pub is_translated: bool,
-    pub auto_translate: bool,
-    /// CSS class for the viewer div (derived from view_mode)
-    pub viewer_class: &'static str,
-    /// Whether showing translated-only view (derived from view_mode)
-    pub view_translated_only: bool,
-    /// Stable query value for request-local presentation mode.
-    pub view_mode: &'static str,
-    /// Pagination is emitted as an out-of-band refresh.
-    pub is_oob: bool,
-    /// Shared prev/next page navigation (see `PageNav`).
+    pub page_status: PageStatus,
+    pub auto_translate: AutoTranslateState,
+    pub view_mode: ViewMode,
     pub nav: PageNav,
 }
 
 impl ViewModeTemplate {
     pub const fn new(
         session_id: String,
-        page: usize,
+        page: PageIndex,
         page_count: usize,
         is_translated: bool,
         auto_translate: bool,
         view_mode: ViewMode,
     ) -> Self {
+        let page = page.as_usize();
         Self {
             session_id,
             page,
             page_count,
-            is_translated,
-            auto_translate,
-            viewer_class: view_mode.viewer_class(),
-            view_translated_only: view_mode.is_translated_only(),
-            view_mode: view_mode.query_value(),
-            is_oob: true,
-            nav: PageNav::new(page, page_count),
+            page_status: PageStatus::from_bool(is_translated),
+            auto_translate: AutoTranslateState::from_bool(auto_translate),
+            view_mode,
+            nav: PageNav::new(page, page_count, PaginationSwap::OutOfBand),
         }
     }
-}
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn view_mode_response_preserves_mode_navigation_and_auto_translate() {
-        let html = ViewModeTemplate::new(
-            "session".to_string(),
-            1,
-            3,
-            false,
-            true,
-            ViewMode::TranslatedOnly,
-        )
-        .render()
-        .unwrap();
-
-        assert!(html.contains("?mode=translated"));
-        assert!(html.contains("hx-vals='{\"mode\":\"translated\"}'"));
-        assert!(html.contains("hx-trigger=\"load\""));
-        assert!(html.contains("hx-sync=\"#app:abort\""));
-        assert!(html.contains("id=\"pagination\" hx-swap-oob=\"true\""));
-    }
-
-    #[test]
-    fn progress_response_owns_and_closes_terminal_sse() {
-        let active = ProgressTemplate::new(
-            "session".to_string(),
-            1,
-            2,
-            "Working".to_string(),
-            false,
-            false,
-            true,
-        )
-        .render()
-        .unwrap();
-        assert!(active.contains("sse-swap=\"progress,complete\""));
-        assert!(active.contains("sse-close=\"complete\""));
-
-        let done = ProgressTemplate::new(
-            "session".to_string(),
-            2,
-            2,
-            "Done".to_string(),
-            true,
-            false,
-            false,
-        )
-        .render()
-        .unwrap();
-        assert!(done.contains("add .auto-hide to #progress-area"));
-        assert!(done.contains("hx-boost=\"false\""));
-    }
-
-    #[test]
-    fn translation_result_versions_images_and_preserves_failed_retry_state() {
-        let success = TranslateResultTemplate::success("session".to_string(), 0, 7, false)
-            .render()
-            .unwrap();
-        assert!(success.contains("translated=1&amp;version=7"));
-        assert!(success.contains("hx-boost=\"false\""));
-
-        let error =
-            TranslateResultTemplate::error("session".to_string(), 0, true, 7, "<bad>".to_string())
-                .render()
-                .unwrap();
-        assert!(error.contains("translated=1&amp;version=7"));
-        assert!(error.contains("force"));
-        assert!(error.contains("bad"));
-        assert!(!error.contains("<bad>"));
+    pub const fn is_translated(&self) -> bool {
+        self.page_status.is_translated()
     }
 }

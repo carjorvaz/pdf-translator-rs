@@ -1,51 +1,61 @@
-//! PDF Translator Core Library
-//!
-//! This library provides the core functionality for translating PDF documents:
-//! - PDF text extraction and rendering
-//! - Translation via OpenAI-compatible APIs
-//! - Caching (memory and disk)
-//! - PDF overlay creation for translations
+//! Core PDF translation pipeline: extraction, OpenAI-compatible translation,
+//! layered caching, OpenType shaping/layout, and PDF overlay rendering.
 
 pub mod cache;
 pub mod config;
 pub mod error;
 pub mod pdf;
+pub mod telemetry;
 pub mod translator;
 pub mod util;
 
-pub use cache::{CacheKey, TranslationCache};
+pub use cache::{
+    BLOCK_CACHE_VERSION, BlockTranslationKey, ContentKey, RENDER_CACHE_VERSION, RenderedPageKey,
+    TranslationCache,
+};
 pub use config::{
     AppConfig, DEFAULT_SOURCE_LANG, DEFAULT_TARGET_LANG, FontPackConfig, FontPackKind, Lang,
-    LanguageOption, TextColor, TranslatorCacheIdentity, TranslatorConfig, source_languages,
+    LanguageOption, MAX_MEMORY_MAX_MB, MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, MIN_MEMORY_MAX_MB,
+    NormalizedRgb, TextColor, TranslatorCacheIdentity, TranslatorConfig, source_languages,
     target_languages,
 };
 pub use error::{Error, Result};
-pub use pdf::{BoundingBox, OverlayOptions, PageRenderer, PdfDocument, PdfOverlay, TextBlock};
-pub use translator::{OpenAiTranslator, Translator, create_translator};
+pub use pdf::{
+    BoundingBox, LineStructure, OverlayOptions, PageGeometry, PageIndex, PageRenderer,
+    PageRotation, PageSize, PdfDocument, PdfOverlay, PlacedLine, PositionedLine,
+    SourceLineStructure, TextAlignment, TextBlock, TextExtractor, TranslationOverlay, ValidRect,
+};
+pub use telemetry::{
+    OTEL_EXPORTER_OTLP_ENDPOINT_ENV, OTEL_SERVICE_NAME_ENV, OTLP_CHANNEL_CAPACITY, OtlpConfig,
+    OtlpEndpoint, OtlpLayer, OtlpTelemetryGuard, init_otlp_from_env, init_otlp_layer,
+};
+pub use translator::{
+    OpenAiTranslator, Translator, ValidatedApiBase, create_translator,
+    create_translator_with_client,
+};
 pub use util::clear_translation_cache;
 
 use std::sync::Arc;
+
+use futures::stream::{self, StreamExt};
 use tracing::{debug, info, warn};
 
+/// Upper bound on concurrent LLM requests issued for text blocks on a single page.
+const MAX_CONCURRENT_BLOCK_TRANSLATIONS: usize = 4;
+
 /// Validated, immutable snapshot of bundled and optional font bytes.
-///
-/// Loading reads configured files once. Replacing a configured file has no
-/// effect until a new registry is created (normally an application restart).
-/// Font parser internals and byte storage remain opaque.
 #[derive(Clone)]
 pub struct FontRegistry {
     fonts: Arc<pdf::font::FontCollection>,
 }
 
 impl FontRegistry {
-    /// Load and validate all configured optional font packs.
     pub fn from_config(config: &AppConfig) -> Result<Self> {
         Ok(Self {
             fonts: Arc::new(pdf::font::FontCollection::new(&config.font_packs)?),
         })
     }
 
-    /// Validate an output language against bundled and configured capabilities.
     pub fn validate_target_language(&self, target: &Lang) -> Result<()> {
         if target_languages()
             .iter()
@@ -60,7 +70,6 @@ impl FontRegistry {
         }
     }
 
-    /// Return built-in targets plus capabilities proven by configured packs.
     pub fn available_target_languages(&self) -> Vec<LanguageOption> {
         let mut languages = target_languages();
         languages.extend(
@@ -75,31 +84,42 @@ impl FontRegistry {
         Arc::clone(&self.fonts)
     }
 
-    /// Content fingerprint of the active optional font packs — SHA-256 over
-    /// each pack's spec name and file bytes, computed once at startup — or
-    /// `None` when only bundled fonts are used. Folded into rendered-page
-    /// cache keys so replacing a font file invalidates cached pages.
     fn render_identity(&self) -> Option<&[u8; 32]> {
         self.fonts.render_identity()
     }
 }
 
-/// High-level PDF translator that combines all components
+/// Whether page translation produced overlaid output or fell back to the
+/// single-page untranslated original after an overlay error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageOutcome {
+    Translated,
+    FallbackOriginal,
+}
+
+pub struct TranslatedPage {
+    pub page: PageIndex,
+    pub pdf_bytes: Vec<u8>,
+    pub from_cache: bool,
+    pub outcome: PageOutcome,
+}
+
+impl std::fmt::Debug for TranslatedPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranslatedPage")
+            .field("page", &self.page)
+            .field("pdf_bytes_len", &self.pdf_bytes.len())
+            .field("from_cache", &self.from_cache)
+            .field("outcome", &self.outcome)
+            .finish()
+    }
+}
+
 pub struct PdfTranslator {
     translator: Arc<dyn Translator>,
     cache: TranslationCache,
     config: AppConfig,
     font_registry: FontRegistry,
-}
-
-/// Result of translating a single page
-pub struct TranslatedPage {
-    /// Page number (0-indexed)
-    pub page_num: usize,
-    /// Translated PDF bytes (single page)
-    pub pdf_bytes: Vec<u8>,
-    /// Whether this was a cache hit
-    pub from_cache: bool,
 }
 
 impl PdfTranslator {
@@ -109,6 +129,7 @@ impl PdfTranslator {
         config: AppConfig,
         font_registry: FontRegistry,
     ) -> Result<Self> {
+        let config = config.normalized();
         font_registry.validate_target_language(&config.target_lang)?;
         Ok(Self {
             translator,
@@ -118,73 +139,98 @@ impl PdfTranslator {
         })
     }
 
-    /// Create a new PDF translator with the given configuration.
     pub fn new(config: AppConfig) -> Result<Self> {
+        let config = config.normalized();
         let font_registry = FontRegistry::from_config(&config)?;
         let translator = create_translator(&config.translator)?;
         let cache = TranslationCache::new(&config.cache)?;
         Self::from_parts(translator, cache, config, font_registry)
     }
 
-    /// Create with shared translation cache and a previously loaded font snapshot.
     pub fn with_cache_and_font_registry(
         config: AppConfig,
         cache: TranslationCache,
         font_registry: FontRegistry,
     ) -> Result<Self> {
+        let config = config.normalized();
         let translator = create_translator(&config.translator)?;
         Self::from_parts(translator, cache, config, font_registry)
     }
 
-    /// Create with a custom translator.
+    /// Create a translator sharing an existing pooled HTTP client, cache, and
+    /// startup font registry.
+    pub fn with_client_cache_and_registry(
+        client: reqwest::Client,
+        config: AppConfig,
+        cache: TranslationCache,
+        font_registry: FontRegistry,
+    ) -> Result<Self> {
+        let config = config.normalized();
+        let translator = create_translator_with_client(&config.translator, client)?;
+        Self::from_parts(translator, cache, config, font_registry)
+    }
+
     pub fn with_translator(translator: Arc<dyn Translator>, config: AppConfig) -> Result<Self> {
+        let config = config.normalized();
         let font_registry = FontRegistry::from_config(&config)?;
         let cache = TranslationCache::new(&config.cache)?;
         Self::from_parts(translator, cache, config, font_registry)
     }
 
-    /// Translate a single page of a PDF document
+    pub fn with_translator_and_cache(
+        translator: Arc<dyn Translator>,
+        cache: TranslationCache,
+        config: AppConfig,
+        font_registry: FontRegistry,
+    ) -> Result<Self> {
+        Self::from_parts(translator, cache, config, font_registry)
+    }
+
     pub async fn translate_page(
         &self,
         doc: &PdfDocument,
-        page_num: usize,
+        page: PageIndex,
     ) -> Result<TranslatedPage> {
-        self.translate_page_impl(doc, page_num, false, None).await
+        self.translate_page_impl(doc, page, false, None).await
     }
 
-    /// Translate a single page, optionally bypassing cache
     pub async fn translate_page_force(
         &self,
         doc: &PdfDocument,
-        page_num: usize,
+        page: PageIndex,
         force: bool,
     ) -> Result<TranslatedPage> {
-        self.translate_page_impl(doc, page_num, force, None).await
+        self.translate_page_impl(doc, page, force, None).await
     }
 
-    /// Translate a page as a prefetch (logged differently)
     pub async fn translate_page_prefetch(
         &self,
         doc: &PdfDocument,
-        page_num: usize,
+        page: PageIndex,
     ) -> Result<TranslatedPage> {
-        self.translate_page_impl(doc, page_num, false, Some("(prefetch)"))
+        self.translate_page_impl(doc, page, false, Some("(prefetch)"))
             .await
     }
 
-    /// Internal implementation of translate_page
     async fn translate_page_impl(
         &self,
         doc: &PdfDocument,
-        page_num: usize,
+        page_index: PageIndex,
         force: bool,
         label: Option<&str>,
     ) -> Result<TranslatedPage> {
-        // MuPDF parsing is synchronous and must not block an async runtime worker.
+        let page_num = page_index.as_usize();
+        let page_index = doc.page_index(page_num)?;
+
         let extraction_doc = doc.clone();
+        let extraction_span = tracing::Span::current();
+        let extraction_dispatch = tracing::dispatcher::get_default(Clone::clone);
         let blocks = tokio::task::spawn_blocking(move || {
-            let extractor = pdf::TextExtractor::new(&extraction_doc);
-            extractor.extract_page_blocks(page_num)
+            tracing::dispatcher::with_default(&extraction_dispatch, || {
+                let _entered = extraction_span.enter();
+                let extractor = pdf::TextExtractor::new(&extraction_doc);
+                extractor.extract_page_blocks(page_index)
+            })
         })
         .await
         .map_err(|_| Error::PdfTextExtraction {
@@ -212,9 +258,9 @@ impl PdfTranslator {
         let translator_identity = self.translator.cache_identity();
         let cache_key = self.font_registry.render_identity().map_or_else(
             || {
-                CacheKey::from_page(
+                RenderedPageKey::from_page(
                     doc.cache_id(),
-                    page_num,
+                    page_index,
                     &page_text,
                     &translator_identity,
                     &self.config.source_lang,
@@ -223,9 +269,9 @@ impl PdfTranslator {
                 )
             },
             |render_identity| {
-                CacheKey::from_page_with_render_identity(
+                RenderedPageKey::from_page_with_render_identity(
                     doc.cache_id(),
-                    page_num,
+                    page_index,
                     &page_text,
                     &translator_identity,
                     &self.config.source_lang,
@@ -236,13 +282,13 @@ impl PdfTranslator {
             },
         );
 
-        // Check cache (unless force is set)
         if !force && let Some(cached) = self.cache.get(&cache_key).await {
             debug!("Cache hit for page {}", page_num);
             return Ok(TranslatedPage {
-                page_num,
-                pdf_bytes: cached,
+                page: page_index,
+                pdf_bytes: cached.to_vec(),
                 from_cache: true,
+                outcome: PageOutcome::Translated,
             });
         }
 
@@ -254,33 +300,86 @@ impl PdfTranslator {
             label.unwrap_or("")
         );
 
-        // Translate each block
-        let mut overlays = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            if block.text.trim().is_empty() {
-                continue;
-            }
+        // Translate non-empty blocks concurrently with bounded parallelism while
+        // preserving deterministic source block order for layout & collision.
+        let indexed_blocks: Vec<(usize, pdf::TextBlock)> = blocks
+            .into_iter()
+            .filter(|block| !block.text.trim().is_empty())
+            .enumerate()
+            .collect();
 
-            let translated = self
-                .translator
-                .translate(
+        let translator = Arc::clone(&self.translator);
+        let cache = self.cache.clone();
+        let source_lang = self.config.source_lang.clone();
+        let target_lang = self.config.target_lang.clone();
+        let block_count = indexed_blocks.len();
+        let mut translation_stream = stream::iter(indexed_blocks)
+            .map(|(index, block)| {
+                let translator = Arc::clone(&translator);
+                let cache = cache.clone();
+                let source_lang = source_lang.clone();
+                let target_lang = target_lang.clone();
+                let block_key = BlockTranslationKey::new(
                     &block.text,
-                    &self.config.source_lang,
-                    &self.config.target_lang,
-                )
-                .await?;
+                    &source_lang,
+                    &target_lang,
+                    &translator_identity,
+                );
+                async move {
+                    if !force && let Some(cached_text) = cache.get_block(&block_key).await {
+                        return Ok::<_, Error>((index, block_key, cached_text, block, false));
+                    }
 
-            overlays.push(pdf::overlay::TranslationOverlay {
-                bbox: block.bbox,
-                translated,
-                font_size: block.font_size,
-                alignment: block.alignment,
-                source_line_bboxes: block.line_bboxes,
-                source_line_structure: block.line_structure,
-            });
+                    let translated = translator
+                        .translate(&block.text, &source_lang, &target_lang)
+                        .await?;
+                    if translated.trim().is_empty() {
+                        return Err(Error::TranslationInvalidResponse(
+                            "Translator returned an empty block translation".to_string(),
+                        ));
+                    }
+                    Ok::<_, Error>((index, block_key, translated, block, true))
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_BLOCK_TRANSLATIONS);
+
+        let mut translated_overlays: Vec<(usize, pdf::overlay::TranslationOverlay)> =
+            Vec::with_capacity(block_count);
+        let mut newly_translated_blocks: Vec<(BlockTranslationKey, String)> = Vec::new();
+
+        while let Some(item) = translation_stream.next().await {
+            match item {
+                Ok((index, block_key, translated, block, newly_translated)) => {
+                    if newly_translated {
+                        newly_translated_blocks.push((block_key, translated.clone()));
+                    }
+                    translated_overlays.push((
+                        index,
+                        pdf::overlay::TranslationOverlay {
+                            bbox: block.bbox,
+                            translated,
+                            font_size: block.font_size,
+                            alignment: block.alignment,
+                            source_line_bboxes: block.line_bboxes,
+                            source_line_structure: block.line_structure,
+                        },
+                    ));
+                }
+                Err(error) => {
+                    // Stop scheduling remaining blocks, but persist completed
+                    // block translations so retries avoid duplicate LLM calls.
+                    drop(translation_stream);
+                    self.cache_translated_blocks(&newly_translated_blocks).await;
+                    return Err(error);
+                }
+            }
         }
+        translated_overlays.sort_unstable_by_key(|(index, _)| *index);
+        let overlays: Vec<pdf::overlay::TranslationOverlay> = translated_overlays
+            .into_iter()
+            .map(|(_, overlay)| overlay)
+            .collect();
 
-        // lopdf overlay generation is synchronous and uses owned inputs off-runtime.
         let overlay_options = OverlayOptions {
             text_color: self.config.text_color,
             language: Some(self.config.target_lang.as_str().to_string()),
@@ -289,41 +388,86 @@ impl PdfTranslator {
         let pdf_data = doc.bytes_arc();
         let overlay_pdf_data = Arc::clone(&pdf_data);
         let font_registry = self.font_registry.clone();
-        let pdf_bytes = match tokio::task::spawn_blocking(move || {
-            let overlay = PdfOverlay::from_registry(overlay_options, &font_registry);
-            overlay.apply_overlays(overlay_pdf_data.as_slice(), page_num, &overlays)
+        let overlay_span = tracing::Span::current();
+        let overlay_dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let overlay_result = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&overlay_dispatch, || {
+                let _entered = overlay_span.enter();
+                let overlay = PdfOverlay::from_registry(overlay_options, &font_registry);
+                overlay.apply_overlays(overlay_pdf_data.as_slice(), page_index, &overlays)
+            })
         })
-        .await
-        {
-            Ok(Ok(bytes)) => bytes,
+        .await;
+
+        match overlay_result {
+            Ok(Ok(pdf_bytes)) => {
+                tokio::join!(
+                    self.cache_translated_blocks(&newly_translated_blocks),
+                    self.cache.insert(&cache_key, pdf_bytes.clone()),
+                );
+                Ok(TranslatedPage {
+                    page: page_index,
+                    pdf_bytes,
+                    from_cache: false,
+                    outcome: PageOutcome::Translated,
+                })
+            }
             Ok(Err(error)) => {
-                // A single page whose overlay fails (e.g. a degenerate
-                // bounding box) must not abort the whole run: fall back to
-                // the original page bytes so the page ships untranslated and
-                // the final combine still runs.
+                // Fall back to the single requested original page (never the
+                // full multi-page source PDF) and never poison L1 or L2 caches.
                 warn!(
-                    "Page {} overlay failed ({}); using original page bytes",
+                    "Page {} overlay failed ({}); falling back to untranslated single page",
                     page_num, error
                 );
-                pdf_data.as_ref().clone()
+                let fallback_bytes = Self::extract_fallback_page(pdf_data, page_index).await?;
+                Ok(TranslatedPage {
+                    page: page_index,
+                    pdf_bytes: fallback_bytes,
+                    from_cache: false,
+                    outcome: PageOutcome::FallbackOriginal,
+                })
             }
             Err(join_error) => {
                 warn!(
-                    "Page {} overlay worker failed ({}); using original page bytes",
+                    "Page {} overlay worker failed ({}); falling back to untranslated single page",
                     page_num, join_error
                 );
-                pdf_data.as_ref().clone()
+                let fallback_bytes = Self::extract_fallback_page(pdf_data, page_index).await?;
+                Ok(TranslatedPage {
+                    page: page_index,
+                    pdf_bytes: fallback_bytes,
+                    from_cache: false,
+                    outcome: PageOutcome::FallbackOriginal,
+                })
             }
-        };
+        }
+    }
 
-        // Store in cache
-        self.cache.insert(&cache_key, pdf_bytes.clone()).await;
+    async fn cache_translated_blocks(&self, blocks: &[(BlockTranslationKey, String)]) {
+        if blocks.is_empty() {
+            return;
+        }
+        stream::iter(blocks)
+            .for_each_concurrent(MAX_CONCURRENT_BLOCK_TRANSLATIONS, |(key, text)| {
+                let cache = self.cache.clone();
+                async move {
+                    cache.insert_block(key, text).await;
+                }
+            })
+            .await;
+    }
 
-        Ok(TranslatedPage {
-            page_num,
-            pdf_bytes,
-            from_cache: false,
+    async fn extract_fallback_page(
+        pdf_data: Arc<Vec<u8>>,
+        page_index: PageIndex,
+    ) -> Result<Vec<u8>> {
+        tokio::task::spawn_blocking(move || {
+            pdf::overlay::extract_single_page_pdf(pdf_data.as_slice(), page_index)
         })
+        .await
+        .map_err(|_| {
+            Error::PdfOverlay("fallback single-page extraction worker failed".to_string())
+        })?
     }
 
     pub const fn config(&self) -> &AppConfig {
@@ -331,81 +475,15 @@ impl PdfTranslator {
     }
 }
 
-/// Convenience function to render a page from a document as PNG
-pub fn render_page(doc: &PdfDocument, page_num: usize, scale: f32) -> Result<Vec<u8>> {
+/// Render a PDF page as PNG.
+pub fn render_page(doc: &PdfDocument, page: PageIndex, scale: f32) -> Result<Vec<u8>> {
     let renderer = PageRenderer::with_scale(doc, scale);
-    renderer.render_page_png(page_num)
+    renderer.render_page_png(page)
 }
 
-/// Convenience function to render a page from a document as WebP (lossless)
-pub fn render_page_webp(doc: &PdfDocument, page_num: usize, scale: f32) -> Result<Vec<u8>> {
+/// Render a PDF page as lossy WebP (quality 85).
+#[cfg(feature = "webp")]
+pub fn render_page_webp(doc: &PdfDocument, page: PageIndex, scale: f32) -> Result<Vec<u8>> {
     let renderer = PageRenderer::with_scale(doc, scale);
-    renderer.render_page_webp(page_num)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn config_with_target(target: &str) -> AppConfig {
-        AppConfig {
-            target_lang: Lang::new(target),
-            cache: crate::config::CacheConfig {
-                memory_enabled: false,
-                disk_enabled: false,
-                ..crate::config::CacheConfig::default()
-            },
-            ..AppConfig::default()
-        }
-    }
-
-    #[test]
-    fn test_default_config() {
-        let config = AppConfig::default();
-        assert_eq!(config.source_lang.as_str(), "fr");
-        assert_eq!(config.target_lang.as_str(), "en");
-    }
-
-    #[test]
-    fn supported_targets_and_arbitrary_sources_are_accepted() {
-        for language in target_languages() {
-            let mut config = config_with_target(language.code);
-            config.source_lang = Lang::new("ar");
-            assert!(
-                PdfTranslator::new(config).is_ok(),
-                "supported target {} was rejected",
-                language.code
-            );
-        }
-    }
-
-    #[test]
-    fn arabic_is_an_enabled_render_target() {
-        assert!(
-            target_languages()
-                .iter()
-                .any(|language| language.code == "ar" && language.name == "Arabic")
-        );
-        assert!(PdfTranslator::new(config_with_target("ar")).is_ok());
-    }
-    #[test]
-    fn proven_broad_script_targets_have_consistent_source_options() {
-        for (code, name, flag) in [
-            ("el", "Greek", "🇬🇷"),
-            ("ru", "Russian", "🇷🇺"),
-            ("uk", "Ukrainian", "🇺🇦"),
-            ("bg", "Bulgarian", "🇧🇬"),
-            ("he", "Hebrew", "🇮🇱"),
-            ("fa", "Persian", "🇮🇷"),
-            ("ur", "Urdu", "🇵🇰"),
-        ] {
-            assert!(target_languages().iter().any(|language| {
-                language.code == code && language.name == name && language.flag == flag
-            }));
-            assert!(source_languages().iter().any(|language| {
-                language.code == code && language.name == name && language.flag == flag
-            }));
-            assert!(PdfTranslator::new(config_with_target(code)).is_ok());
-        }
-    }
+    renderer.render_page_webp(page)
 }

@@ -11,8 +11,8 @@
 use async_trait::async_trait;
 use lopdf::{Dictionary, Document as LoDocument, Object, Stream};
 use pdf_translator_core::{
-    AppConfig, Error, FontPackConfig, FontPackKind, Lang, OverlayOptions, PdfDocument, PdfOverlay,
-    PdfTranslator, Result, Translator, TranslatorCacheIdentity,
+    AppConfig, Error, FontPackConfig, FontPackKind, Lang, OverlayOptions, PageIndex, PdfDocument,
+    PdfOverlay, PdfTranslator, Result, Translator, TranslatorCacheIdentity,
     pdf::{BoundingBox, PageRenderer, SourceLineStructure, TextAlignment, TranslationOverlay},
     translator::TranslatorInfo,
 };
@@ -382,7 +382,7 @@ fn ordinary_source_extraction_is_unchanged() {
     let bytes = text_lines_pdf(&[(40.0, 240.0, "Ordinary source text")]);
     let doc = PdfDocument::from_bytes(bytes).expect("ordinary source PDF");
     let blocks = pdf_translator_core::pdf::TextExtractor::new(&doc)
-        .extract_page_blocks(0)
+        .extract_page_blocks(PageIndex::new(0))
         .expect("ordinary extraction");
     assert_eq!(
         blocks
@@ -410,7 +410,7 @@ fn arabic_overlay_extracts_exact_logical_actual_text() {
         font_size: Some(18.0),
         ..Default::default()
     })
-    .apply_overlays(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, PageIndex::new(0), &[overlay])
     .expect("Arabic overlay should produce a valid PDF");
     let mut document = LoDocument::load_mem(&output).expect("output PDF parses");
     let expected = translated.encode_utf16().flat_map(u16::to_be_bytes).fold(
@@ -456,7 +456,7 @@ fn arabic_overlay_extracts_exact_logical_actual_text() {
     let extracted = pdf_translator_core::pdf::TextExtractor::new(
         &PdfDocument::from_bytes(compressed_output).expect("generated PDF opens"),
     )
-    .extract_page_blocks(0)
+    .extract_page_blocks(PageIndex::new(0))
     .expect("generated overlay extracts");
     assert_eq!(
         extracted.len(),
@@ -482,11 +482,11 @@ fn rotated_cropped_overlay_extracts_exact_text_and_page_geometry() {
         font_size: Some(18.0),
         ..Default::default()
     })
-    .apply_overlays(&inherited_geometry_pdf(), 0, &[overlay])
+    .apply_overlays(&inherited_geometry_pdf(), PageIndex::new(0), &[overlay])
     .expect("rotated cropped overlay");
     let document = PdfDocument::from_bytes(output).expect("generated PDF opens");
     let extracted = pdf_translator_core::pdf::TextExtractor::new(&document)
-        .extract_page_blocks(0)
+        .extract_page_blocks(PageIndex::new(0))
         .expect("rotated cropped extraction");
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].text, translated);
@@ -536,7 +536,7 @@ fn third_party_span_actual_text_is_not_intercepted() {
     document.save_to(&mut bytes).expect("third-party PDF saves");
     let source = PdfDocument::from_bytes(bytes).expect("third-party PDF opens");
     let extracted = pdf_translator_core::pdf::TextExtractor::new(&source)
-        .extract_page_blocks(0)
+        .extract_page_blocks(PageIndex::new(0))
         .expect("third-party extraction");
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].text, "visible source");
@@ -546,7 +546,7 @@ fn blank_arabic_overlay_has_local_ink_and_right_anchor() {
     let bytes = blank_pdf();
     let source = PdfDocument::from_bytes(bytes.clone()).expect("blank source");
     let original = PageRenderer::with_scale(&source, 1.0)
-        .render_page(0)
+        .render_page(PageIndex::new(0))
         .expect("blank raster");
     assert!(
         original
@@ -567,11 +567,11 @@ fn blank_arabic_overlay_has_local_ink_and_right_anchor() {
         font_size: Some(20.0),
         ..Default::default()
     })
-    .apply_overlays(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, PageIndex::new(0), &[overlay])
     .expect("Arabic output");
     let rendered = PdfDocument::from_bytes(output).expect("output parse");
     let image = PageRenderer::with_scale(&rendered, 1.0)
-        .render_page(0)
+        .render_page(PageIndex::new(0))
         .expect("output raster");
     let dark = |x: u32, y: u32| {
         let pixel = image.get_pixel(x, y).0;
@@ -624,11 +624,11 @@ fn joined_arabic_raster_differs_from_zwnj_disconnected_letters() {
             font_size: Some(36.0),
             ..Default::default()
         })
-        .apply_overlays(&bytes, 0, &[overlay])
+        .apply_overlays(&bytes, PageIndex::new(0), &[overlay])
         .expect("Arabic output");
         let rendered = PdfDocument::from_bytes(output).expect("output parse");
         let image = PageRenderer::with_scale(&rendered, 2.0)
-            .render_page(0)
+            .render_page(PageIndex::new(0))
             .expect("output raster");
         let x0 = 240_u32;
         let y0 = 80_u32;
@@ -677,11 +677,11 @@ fn blank_narrow_arabic_wraps_into_right_anchored_bands() {
         font_size: Some(20.0),
         ..Default::default()
     })
-    .apply_overlays(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, PageIndex::new(0), &[overlay])
     .expect("wrapped Arabic output");
     let rendered = PdfDocument::from_bytes(output).expect("output parse");
     let image = PageRenderer::with_scale(&rendered, 1.0)
-        .render_page(0)
+        .render_page(PageIndex::new(0))
         .expect("output raster");
     let mut rows = Vec::new();
     for y in 30..180 {
@@ -753,7 +753,7 @@ fn hebrew_niqqud_mixed_bidi_raster_and_exact_extraction() {
         font_size: Some(20.0),
         ..Default::default()
     })
-    .apply_overlays(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, PageIndex::new(0), &[overlay])
     .expect("Hebrew mixed-bidi output");
 
     let document = LoDocument::load_mem(&output).expect("Hebrew PDF parses");
@@ -773,13 +773,13 @@ fn hebrew_niqqud_mixed_bidi_raster_and_exact_extraction() {
 
     let translated_pdf = PdfDocument::from_bytes(output).expect("Hebrew PDF opens");
     let extracted = pdf_translator_core::pdf::TextExtractor::new(&translated_pdf)
-        .extract_page_blocks(0)
+        .extract_page_blocks(PageIndex::new(0))
         .expect("Hebrew extraction");
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].text, translated);
 
     let image = PageRenderer::with_scale(&translated_pdf, 1.0)
-        .render_page(0)
+        .render_page(PageIndex::new(0))
         .expect("Hebrew raster");
     let ink: Vec<_> = (40..120)
         .flat_map(|y| (40..=302).map(move |x| (x, y)))
@@ -812,7 +812,7 @@ fn greek_cyrillic_symbols_raster_extract_and_embed_only_used_faces() {
         font_size: Some(17.0),
         ..Default::default()
     })
-    .apply_overlays(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, PageIndex::new(0), &[overlay])
     .expect("Greek/Cyrillic/Symbols output");
 
     let document = LoDocument::load_mem(&output).expect("broad output parses");
@@ -830,7 +830,7 @@ fn greek_cyrillic_symbols_raster_extract_and_embed_only_used_faces() {
 
     let translated_pdf = PdfDocument::from_bytes(output).expect("broad output opens");
     let extracted = pdf_translator_core::pdf::TextExtractor::new(&translated_pdf)
-        .extract_page_blocks(0)
+        .extract_page_blocks(PageIndex::new(0))
         .expect("broad output extraction");
     assert_eq!(
         extracted
@@ -840,7 +840,7 @@ fn greek_cyrillic_symbols_raster_extract_and_embed_only_used_faces() {
         translated
     );
     let image = PageRenderer::with_scale(&translated_pdf, 1.0)
-        .render_page(0)
+        .render_page(PageIndex::new(0))
         .expect("broad output raster");
     let ink = image
         .pixels()
@@ -885,11 +885,11 @@ fn assert_optional_pack_raster_and_extracts(
         &config,
     )
     .expect("validated optional pack")
-    .apply_overlays(&blank_pdf(), 0, &[overlay])
+    .apply_overlays(&blank_pdf(), PageIndex::new(0), &[overlay])
     .expect("optional-script overlay");
     let document = PdfDocument::from_bytes(output).expect("translated output opens");
     let extracted = pdf_translator_core::pdf::TextExtractor::new(&document)
-        .extract_page_blocks(0)
+        .extract_page_blocks(PageIndex::new(0))
         .expect("optional-script text extracts");
     assert_eq!(
         extracted
@@ -899,7 +899,7 @@ fn assert_optional_pack_raster_and_extracts(
         translated
     );
     let image = PageRenderer::with_scale(&document, 1.0)
-        .render_page(0)
+        .render_page(PageIndex::new(0))
         .expect("optional-script output rasters");
     let ink = image
         .pixels()
@@ -988,7 +988,7 @@ fn mixed_overlay_has_two_structural_type0_fonts() {
         font_size: Some(20.0),
         ..Default::default()
     })
-    .apply_overlays(&bytes, 0, &[overlay])
+    .apply_overlays(&bytes, PageIndex::new(0), &[overlay])
     .expect("mixed output");
     let document = LoDocument::load_mem(&output).expect("lopdf parse");
     let structure = format!("{:?}", document.objects);
@@ -1046,9 +1046,18 @@ fn mixed_overlay_has_two_structural_type0_fonts() {
             type0.get(b"Subtype").expect("Type0 subtype"),
             &Object::Name(b"Type0".to_vec())
         );
-        assert_eq!(
-            type0.get(b"BaseFont").expect("Type0 BaseFont"),
-            &Object::Name(base_font.to_vec())
+        let type0_base_font = type0
+            .get(b"BaseFont")
+            .expect("Type0 BaseFont")
+            .as_name()
+            .expect("Type0 BaseFont name");
+        assert!(
+            type0_base_font.len() == 7 + base_font.len()
+                && type0_base_font[6] == b'+'
+                && type0_base_font[..6].iter().all(u8::is_ascii_uppercase)
+                && &type0_base_font[7..] == base_font,
+            "expected ISO 32000-1 subset prefix on Type0 BaseFont, got {:?}",
+            String::from_utf8_lossy(type0_base_font)
         );
         let cmap_id = type0
             .get(b"ToUnicode")
@@ -1079,7 +1088,7 @@ fn mixed_overlay_has_two_structural_type0_fonts() {
             .expect("CIDFont dictionary");
         assert_eq!(
             cid_font.get(b"BaseFont").expect("CIDFont BaseFont"),
-            &Object::Name(base_font.to_vec())
+            &Object::Name(type0_base_font.to_vec())
         );
         let descriptor_id = cid_font
             .get(b"FontDescriptor")
@@ -1093,7 +1102,7 @@ fn mixed_overlay_has_two_structural_type0_fonts() {
             .expect("descriptor dictionary");
         assert_eq!(
             descriptor.get(b"FontName").expect("descriptor FontName"),
-            &Object::Name(base_font.to_vec())
+            &Object::Name(type0_base_font.to_vec())
         );
         let cid_map_id = cid_font
             .get(b"CIDToGIDMap")
@@ -1127,7 +1136,7 @@ async fn test_translate_page_with_mock() {
     let pdf_translator =
         PdfTranslator::with_translator(translator, config).expect("Should create translator");
 
-    let result = pdf_translator.translate_page(&doc, 0).await;
+    let result = pdf_translator.translate_page(&doc, PageIndex::new(0)).await;
     assert!(
         result.is_ok(),
         "Translation should succeed: {:?}",
@@ -1135,7 +1144,7 @@ async fn test_translate_page_with_mock() {
     );
 
     let translated = result.unwrap();
-    assert_eq!(translated.page_num, 0);
+    assert_eq!(translated.page, PageIndex::new(0));
     assert!(
         !translated.pdf_bytes.is_empty(),
         "Should produce PDF output"
@@ -1156,12 +1165,12 @@ async fn pdf_translator_renders_mocked_arabic_end_to_end() {
         PdfTranslator::with_translator(translator, config).expect("Arabic target is enabled");
 
     let translated = pdf_translator
-        .translate_page(&doc, 0)
+        .translate_page(&doc, PageIndex::new(0))
         .await
         .expect("Arabic page translation");
     let output = PdfDocument::from_bytes(translated.pdf_bytes).expect("translated PDF parses");
     let image = PageRenderer::with_scale(&output, 1.0)
-        .render_page(0)
+        .render_page(PageIndex::new(0))
         .expect("translated PDF rasters");
     assert!(
         image
@@ -1231,7 +1240,7 @@ fn promoted_group_source() -> PdfDocument {
 async fn page_promoted_group_sends_preserved_newlines_to_translator() {
     let doc = promoted_group_source();
     let blocks = pdf_translator_core::pdf::TextExtractor::new(&doc)
-        .extract_page_blocks(0)
+        .extract_page_blocks(PageIndex::new(0))
         .expect("grouped verse extracts");
     assert_eq!(blocks.len(), 9, "{blocks:#?}");
     assert_eq!(
@@ -1263,7 +1272,7 @@ async fn page_promoted_group_sends_preserved_newlines_to_translator() {
     });
     PdfTranslator::with_translator(translator, test_config())
         .expect("translator")
-        .translate_page_force(&doc, 0, true)
+        .translate_page_force(&doc, PageIndex::new(0), true)
         .await
         .expect("promoted grouped verse translates");
     let seen = seen.lock().expect("seen lock").clone();
@@ -1285,7 +1294,7 @@ fn prose_visual_wraps_join_text_but_retain_real_line_regions() {
     .expect("prose PDF opens");
 
     let blocks = pdf_translator_core::pdf::TextExtractor::new(&doc)
-        .extract_page_blocks(0)
+        .extract_page_blocks(PageIndex::new(0))
         .expect("prose extracts");
     assert_eq!(blocks.len(), 1);
     assert_eq!(
@@ -1299,7 +1308,7 @@ fn prose_visual_wraps_join_text_but_retain_real_line_regions() {
 async fn matched_verse_translation_preserves_extracted_line_regions_through_render() {
     let doc = verse_source();
     let blocks = pdf_translator_core::pdf::TextExtractor::new(&doc)
-        .extract_page_blocks(0)
+        .extract_page_blocks(PageIndex::new(0))
         .expect("verse extracts");
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].line_bboxes.len(), 4, "{:#?}", blocks[0]);
@@ -1316,7 +1325,7 @@ async fn matched_verse_translation_preserves_extracted_line_regions_through_rend
     });
     let translated = PdfTranslator::with_translator(translator, test_config())
         .expect("translator")
-        .translate_page_force(&doc, 0, true)
+        .translate_page_force(&doc, PageIndex::new(0), true)
         .await
         .expect("matched verse translates");
     assert_eq!(
@@ -1333,7 +1342,7 @@ async fn matched_verse_translation_preserves_extracted_line_regions_through_rend
     }
     let output = PdfDocument::from_bytes(translated.pdf_bytes).expect("output PDF opens");
     PageRenderer::with_scale(&output, 1.0)
-        .render_page(0)
+        .render_page(PageIndex::new(0))
         .expect("matched verse renders");
 }
 
@@ -1341,7 +1350,7 @@ async fn matched_verse_translation_preserves_extracted_line_regions_through_rend
 async fn changed_verse_line_count_reflows_as_a_paragraph_through_render() {
     let doc = verse_source();
     let source_block = pdf_translator_core::pdf::TextExtractor::new(&doc)
-        .extract_page_blocks(0)
+        .extract_page_blocks(PageIndex::new(0))
         .expect("verse extracts")
         .pop()
         .expect("verse block");
@@ -1351,7 +1360,7 @@ async fn changed_verse_line_count_reflows_as_a_paragraph_through_render() {
     });
     let translated = PdfTranslator::with_translator(translator, test_config())
         .expect("translator")
-        .translate_page_force(&doc, 0, true)
+        .translate_page_force(&doc, PageIndex::new(0), true)
         .await
         .expect("changed verse translates");
 
@@ -1364,7 +1373,7 @@ async fn changed_verse_line_count_reflows_as_a_paragraph_through_render() {
     );
     let output = PdfDocument::from_bytes(translated.pdf_bytes).expect("output PDF opens");
     PageRenderer::with_scale(&output, 1.0)
-        .render_page(0)
+        .render_page(PageIndex::new(0))
         .expect("reflowed paragraph renders");
 }
 
@@ -1377,15 +1386,11 @@ async fn test_translation_error_handling() {
     let pdf_translator =
         PdfTranslator::with_translator(translator, config).expect("Should create translator");
 
-    let result = pdf_translator.translate_page(&doc, 0).await;
+    let result = pdf_translator.translate_page(&doc, PageIndex::new(0)).await;
 
     // The fixture page contains extractable text, so the failing mock is
     // invoked and its error must propagate out of the pipeline.
-    assert!(
-        result.is_err(),
-        "failing translator error must propagate from the pipeline"
-    );
-    let err = result.err().expect("is_err checked above");
+    let err = result.expect_err("failing translator error must propagate from the pipeline");
     assert!(
         format!("{err}").contains("Mock translation failure"),
         "Should contain mock error message, got: {err}"
@@ -1407,7 +1412,7 @@ async fn test_cache_hit_on_second_translation() {
 
     // First translation - should not be cached
     let first = pdf_translator
-        .translate_page(&doc, 0)
+        .translate_page(&doc, PageIndex::new(0))
         .await
         .expect("First translation should succeed");
     assert!(
@@ -1417,7 +1422,7 @@ async fn test_cache_hit_on_second_translation() {
 
     // Second translation - should be cached
     let second = pdf_translator
-        .translate_page(&doc, 0)
+        .translate_page(&doc, PageIndex::new(0))
         .await
         .expect("Second translation should succeed");
     assert!(second.from_cache, "Second translation should be from cache");
@@ -1440,13 +1445,13 @@ async fn test_force_bypasses_cache() {
 
     // First translation
     let _ = pdf_translator
-        .translate_page(&doc, 0)
+        .translate_page(&doc, PageIndex::new(0))
         .await
         .expect("First translation should succeed");
 
     // Force re-translation - should bypass cache
     let forced = pdf_translator
-        .translate_page_force(&doc, 0, true)
+        .translate_page_force(&doc, PageIndex::new(0), true)
         .await
         .expect("Forced translation should succeed");
     assert!(!forced.from_cache, "Forced translation should bypass cache");
@@ -1463,7 +1468,7 @@ fn test_overlay_creates_valid_pdf() {
     let overlay = PdfOverlay::new(options);
 
     // Create overlay with empty translations (just tests PDF manipulation)
-    let result = overlay.apply_overlays(doc.bytes(), 0, &[]);
+    let result = overlay.apply_overlays(doc.bytes(), PageIndex::new(0), &[]);
     assert!(
         result.is_ok(),
         "Should create overlay PDF: {:?}",
@@ -1494,7 +1499,7 @@ fn test_overlay_with_translation() {
     }];
 
     let pdf_bytes = overlay
-        .apply_overlays(doc.bytes(), 0, &overlays)
+        .apply_overlays(doc.bytes(), PageIndex::new(0), &overlays)
         .expect("Should create overlay with translations");
 
     // The output must be a real, structurally sound PDF: parse it and inspect
@@ -1552,7 +1557,7 @@ fn test_overlay_with_translation() {
 fn translated_page_materializes_inherited_geometry_and_resources() {
     let input = inherited_geometry_pdf();
     let output = PdfOverlay::new(OverlayOptions::default())
-        .apply_overlays(&input, 0, &[])
+        .apply_overlays(&input, PageIndex::new(0), &[])
         .expect("inherited page should produce a standalone PDF");
     let parsed = LoDocument::load_mem(&output).expect("output should parse");
     let page_id = *parsed.get_pages().get(&1).expect("output page");
@@ -1587,10 +1592,11 @@ fn translated_overlay_is_searchable_as_unicode() {
         source_line_structure: SourceLineStructure::Visual,
     }];
     let output = PdfOverlay::new(OverlayOptions::default())
-        .apply_overlays(doc.bytes(), 0, &overlays)
+        .apply_overlays(doc.bytes(), PageIndex::new(0), &overlays)
         .expect("Unicode overlay should be created");
     let output_doc = PdfDocument::from_bytes(output).expect("overlay output should open");
-    let blocks = pdf_translator_core::pdf::TextExtractor::new(&output_doc).extract_page_blocks(0);
+    let blocks = pdf_translator_core::pdf::TextExtractor::new(&output_doc)
+        .extract_page_blocks(PageIndex::new(0));
     let extracted = blocks
         .expect("overlay text should extract")
         .into_iter()
@@ -1610,7 +1616,7 @@ fn translated_overlay_is_searchable_as_unicode() {
 #[test]
 fn test_render_page_png() {
     let doc = load_test_pdf();
-    let result = pdf_translator_core::render_page(&doc, 0, 1.0);
+    let result = pdf_translator_core::render_page(&doc, PageIndex::new(0), 1.0);
 
     assert!(result.is_ok(), "Should render page: {:?}", result.err());
 
@@ -1624,10 +1630,11 @@ fn test_render_page_png() {
     );
 }
 
+#[cfg(feature = "webp")]
 #[test]
 fn test_render_page_webp() {
     let doc = load_test_pdf();
-    let result = pdf_translator_core::render_page_webp(&doc, 0, 1.0);
+    let result = pdf_translator_core::render_page_webp(&doc, PageIndex::new(0), 1.0);
 
     assert!(
         result.is_ok(),
@@ -1649,8 +1656,9 @@ fn test_render_page_webp() {
 fn rasterization_rejects_unbounded_scale_before_allocation() {
     let doc = load_test_pdf();
     let renderer = pdf_translator_core::pdf::PageRenderer::with_scale(&doc, 1_000_000.0);
-    assert!(renderer.page_size(0).is_err());
-    assert!(renderer.render_page_webp(0).is_err());
+    assert!(renderer.page_size(PageIndex::new(0)).is_err());
+    #[cfg(feature = "webp")]
+    assert!(renderer.render_page_webp(PageIndex::new(0)).is_err());
 }
 
 #[test]
@@ -1658,7 +1666,7 @@ fn cloned_document_remains_renderable_after_original_drop() {
     let original = load_test_pdf();
     let cloned = original.clone();
     drop(original);
-    let rendered = pdf_translator_core::render_page(&cloned, 0, 1.0)
+    let rendered = pdf_translator_core::render_page(&cloned, PageIndex::new(0), 1.0)
         .expect("cloned document owns its source bytes");
     assert!(rendered.starts_with(&[0x89, b'P', b'N', b'G']));
 }
@@ -1674,7 +1682,8 @@ fn test_invalid_page_number() {
 
     // Try to access a page that doesn't exist
     let page_count = doc.page_count();
-    let result = overlay.apply_overlays(doc.bytes(), page_count + 100, &[]);
+    let out_of_range = PageIndex::try_from(page_count + 100).expect("within i32::MAX");
+    let result = overlay.apply_overlays(doc.bytes(), out_of_range, &[]);
 
     assert!(result.is_err(), "Should fail for invalid page number");
 }

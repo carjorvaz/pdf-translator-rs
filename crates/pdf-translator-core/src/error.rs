@@ -2,98 +2,63 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum Error {
-    // ==========================================================================
-    // PDF Errors
-    // ==========================================================================
-    /// Failed to open or parse a PDF file
     #[error("failed to open PDF: {0}")]
     PdfOpen(String),
 
-    /// Invalid page number requested
     #[error("invalid page number {page} (document has {total} pages)")]
     PdfInvalidPage { page: usize, total: usize },
 
-    /// Failed to extract text from a PDF page
     #[error("failed to extract text from page {page}: {reason}")]
     PdfTextExtraction { page: usize, reason: String },
 
-    /// Failed to render a PDF page
     #[error("failed to render page {page}: {reason}")]
     PdfRender { page: usize, reason: String },
 
-    /// Failed to create a PDF overlay
     #[error("failed to create PDF overlay: {0}")]
     PdfOverlay(String),
 
-    /// Target language cannot be rendered into the output PDF
     #[error("unsupported target language for PDF rendering: {0}")]
     PdfUnsupportedTargetLanguage(String),
 
-    /// Failed to save a PDF
     #[error("failed to save PDF: {0}")]
     PdfSave(String),
 
-    /// Error from the lopdf library
     #[error("lopdf error: {0}")]
     Lopdf(String),
 
-    // ==========================================================================
-    // Translation Errors
-    // ==========================================================================
-    /// Translation API request failed
     #[error("translation API request failed: {0}")]
     TranslationRequest(String),
 
-    /// Invalid response from translation API
     #[error("invalid translation API response: {0}")]
     TranslationInvalidResponse(String),
 
-    /// Rate limited by translation API
     #[error("translation rate limited{}", retry_after.map(|s| format!(", retry after {s} seconds")).unwrap_or_default())]
     TranslationRateLimited { retry_after: Option<u64> },
 
-    /// API key not configured for translation service
     #[error("translation API key not configured")]
     TranslationMissingApiKey,
 
-    /// Translation request timed out
     #[error("translation request timed out")]
     TranslationTimeout,
 
-    /// Maximum retry attempts exceeded for translation
-    #[error("translation failed after maximum retries")]
-    TranslationMaxRetriesExceeded,
+    #[error("translation failed after {attempts} attempts: {last_error}")]
+    TranslationMaxRetriesExceeded { attempts: u32, last_error: String },
 
-    // ==========================================================================
-    // Cache Errors
-    // ==========================================================================
-    /// Failed to initialize the cache
     #[error("failed to initialize cache: {0}")]
     CacheInit(String),
 
-    /// Failed to write to cache
     #[error("failed to write to cache: {0}")]
     CacheWrite(String),
 
-    /// Failed to generate cache key
     #[error("cache key generation failed: {0}")]
     CacheKeyGeneration(String),
 
-    // ==========================================================================
-    // Configuration Errors
-    // ==========================================================================
-    /// Failed to load configuration file
     #[error("failed to load config: {0}")]
     ConfigLoad(String),
 
-    /// Invalid configuration value
     #[error("invalid config value for '{field}': {reason}")]
     ConfigInvalid { field: String, reason: String },
 
-    // ==========================================================================
-    // I/O Errors
-    // ==========================================================================
-    /// General I/O error
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

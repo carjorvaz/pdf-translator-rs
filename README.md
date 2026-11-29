@@ -6,7 +6,7 @@ A fast, local-first PDF translator with side-by-side viewing. Translate PDF docu
 
 > **Note**: This project was built almost entirely through AI-assisted development using [Claude Code](https://github.com/anthropics/claude-code). The human's role was primarily direction, feedback, and review rather than writing code directly.
 
-![Screenshot](docs/screenshot.png)
+![Screenshot](assets/screenshot.png)
 
 ## Motivation
 
@@ -21,9 +21,9 @@ Inspired by [pdf-translator-for-human](https://github.com/davideuler/pdf-transla
 ## Features
 
 - **Web Interface**: Side-by-side view of original and translated pages, translate on demand
-- **CLI Tool**: Batch translate entire documents
+- **CLI Tool**: Batch translate entire documents with bounded page concurrency (`--concurrency`, default `4`, clamped to `1..=16`)
 - **OpenAI-compatible APIs**: Works with llama.cpp, DeepSeek, OpenAI, etc.
-- **Output languages**: Latin-script targets, Greek, Russian, Ukrainian, Bulgarian, Arabic, Persian, Urdu, and Hebrew, with mixed RTL/LTR layout
+- **Output languages**: Latin-script targets, Greek, Russian, Ukrainian, Bulgarian, Arabic, Persian, Urdu, and Hebrew, with mixed RTL/LTR layout and TrueType font subsetting for compact PDFs
 
 ## Usage
 
@@ -113,10 +113,11 @@ Local llama.cpp defaults require no key: `OPENAI_API_BASE` defaults to
 ### Configuration
 
 `config.example.toml` documents the CLI configuration file. Pass an exact file
-with `--config PATH`. Without `--config`, `pdf-translate` first tries
+with `--config PATH`. Without `--config`, `pdf-translate` checks
 `$XDG_CONFIG_HOME/pdf-translator/config.toml` (or
-`$HOME/.config/pdf-translator/config.toml`) and then `./config.toml`; it uses
-the first valid file found, or built-in defaults if neither can be loaded.
+`$HOME/.config/pdf-translator/config.toml`) and then `./config.toml`. If an
+existing config file fails to parse or validate, loading returns an error;
+built-in defaults are used only when no config file is found.
 
 The CLI loads `.env` before parsing options. Existing process environment
 values take precedence over `.env`. `OPENAI_API_BASE`, `OPENAI_API_KEY`, and
@@ -186,13 +187,15 @@ identity-aware proxy with the same origin policy for multi-user deployments.
 
 ### Verification
 
-Native MuPDF and font dependencies are pinned by Nix. Run the full CI-equivalent
-suite with `nix flake check`, or use `./scripts/visual-regression` for the
-focused translation-overlay harness. See the concise
-[repository map and visual invariants](docs/repository-map.md) before changing
-PDF geometry; intentional golden updates use
-`./scripts/visual-regression --update` and require review of the JSON diff.
-For the recovered La Fontaine fable regression, use the opt-in script (never run by CI):
+Native MuPDF and font dependencies are pinned by Nix. Run `./scripts/verify`
+for the local Nix-backed verification suite (`--quick` for fast edit loops,
+`--bench` or `--bench-json` to include the pipeline benchmark), `nix flake check`
+for a full Nix sandbox build and check, or `./scripts/visual-regression` for the
+focused translation-overlay harness. See [AGENTS.md](AGENTS.md) for visual
+invariants and verification rules before changing PDF geometry; intentional
+golden updates use `./scripts/visual-regression --update` and require review of
+the PNG and JSON diffs. For the recovered La Fontaine fable regression, use the
+opt-in script (not run by `nix flake check`):
 
 ```bash
 ./scripts/fable-regression /tmp/fable-overlay.pdf
@@ -239,12 +242,13 @@ fonttools varLib.instancer NotoSansSC-VF.ttf wght=400 \
 The pinned revision is
 [`165c01b46ea533872e002e0785ff17e44f6d97d8`](https://github.com/notofonts/noto-cjk/commit/165c01b46ea533872e002e0785ff17e44f6d97d8).
 The resulting file remains below the 32 MiB per-file limit. It is checked in
-only under `tests/fixtures/fonts/` (about 10.6 MB), is opened from disk by tests,
-and is never `include_bytes!`-compiled into production binaries. The pinned
+only under `crates/pdf-translator-core/tests/fixtures/fonts/` (about 10.6 MB),
+is opened from disk by tests, and is never `include_bytes!`-compiled into
+production binaries. The pinned
 [Noto CJK OFL](https://github.com/notofonts/noto-cjk/blob/165c01b46ea533872e002e0785ff17e44f6d97d8/LICENSE)
 declares no Reserved Font Names. Fonttools instancing retains the upstream
 `Noto Sans SC` family name and does not further subset the official upstream SC
-subset. Normal CI runs loader, Chinese shaping, raster, and exact extraction:
+subset. The default test suite runs loader, Chinese shaping, raster, and exact extraction:
 
 ```bash
 cargo test -p pdf-translator-core --test integration \
@@ -277,7 +281,7 @@ The web UI uses [HTMX](https://htmx.org/) following hypermedia/HATEOAS principle
 
 ## Bundled Assets
 
-PDF rendering uses four local, build-time assets: [Noto Serif](https://fonts.google.com/noto/specimen/Noto+Serif) (Latin, Greek, Cyrillic), [Noto Naskh Arabic](https://fonts.google.com/noto/specimen/Noto+Naskh+Arabic) (Arabic, Persian, Urdu), [Noto Sans Hebrew](https://fonts.google.com/noto/specimen/Noto+Sans+Hebrew), and [Noto Sans Symbols 2](https://fonts.google.com/noto/specimen/Noto+Sans+Symbols+2). The latter two add about 668 KB to the binary; a PDF embeds and compresses only faces actually used on that page, and repeated full font programs are deduplicated when pages are combined. All four are licensed under the [SIL Open Font License 1.1](crates/pdf-translator-core/assets/OFL.txt); Noto Naskh Arabic also carries its upstream [OFL copy](crates/pdf-translator-core/assets/NotoNaskhArabic-OFL.txt). Exact upstream paths, retrieval date, and SHA-256 hashes are recorded in the [Arabic](crates/pdf-translator-core/assets/NotoNaskhArabic-SOURCE.txt), [Hebrew](crates/pdf-translator-core/assets/NotoSansHebrew-SOURCE.txt), and [Symbols 2](crates/pdf-translator-core/assets/NotoSansSymbols2-SOURCE.txt) provenance files.
+PDF rendering uses four local, build-time assets: [Noto Serif](https://fonts.google.com/noto/specimen/Noto+Serif) (Latin, Greek, Cyrillic), [Noto Naskh Arabic](https://fonts.google.com/noto/specimen/Noto+Naskh+Arabic) (Arabic, Persian, Urdu), [Noto Sans Hebrew](https://fonts.google.com/noto/specimen/Noto+Sans+Hebrew), and [Noto Sans Symbols 2](https://fonts.google.com/noto/specimen/Noto+Sans+Symbols+2). The latter two add about 668 KB to the binary; a PDF embeds and compresses only faces actually used on that page, subsets TrueType font programs to used glyphs when `OS/2 fsType` permissions allow (falling back to full embedding otherwise), and deduplicates identical font streams when pages are combined. All four are licensed under the [SIL Open Font License 1.1](crates/pdf-translator-core/assets/OFL.txt); Noto Naskh Arabic also carries its upstream [OFL copy](crates/pdf-translator-core/assets/NotoNaskhArabic-OFL.txt). Exact upstream paths, retrieval date, and SHA-256 hashes are recorded in the [Arabic](crates/pdf-translator-core/assets/NotoNaskhArabic-SOURCE.txt), [Hebrew](crates/pdf-translator-core/assets/NotoSansHebrew-SOURCE.txt), and [Symbols 2](crates/pdf-translator-core/assets/NotoSansSymbols2-SOURCE.txt) provenance files.
 
 ## License
 

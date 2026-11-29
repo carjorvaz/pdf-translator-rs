@@ -1,14 +1,14 @@
 {# Viewer fragment returned when navigating pages - includes OOB updates #}
-<div id="viewer" class="{{ viewer_class }}">
+<div id="viewer" class="{{ self.view_mode.viewer_class() }}">
     <div class="viewer-body">
         <div class="panel" id="original-panel">
             <img id="original-img" class="page-image" src="/api/page/{{ session_id }}/{{ page }}" alt="Original page" decoding="async">
         </div>
         <div class="panel" id="translated-panel">
             <div id="translated-content" aria-live="polite" aria-atomic="true">
-                {% if is_translated %}
+                {% if self.is_translated() %}
                 <img class="page-image" src="/api/page/{{ session_id }}/{{ page }}?translated=1" alt="Translated page {{ page + 1 }}" decoding="async">
-                {% elif auto_translate %}
+                {% elif self.auto_translate.is_enabled() %}
                 {# Auto-trigger translation on navigation when auto-translate is enabled #}
                 <div class="placeholder"
                      hx-post="/api/translate/{{ session_id }}/{{ page + 1 }}"
@@ -54,16 +54,16 @@
             hx-swap="outerHTML"
             hx-sync="#app:replace"
             hx-push-url="/view/{{ session_id }}/{{ page + 1 }}?mode=both"
-            aria-pressed="{% if !view_translated_only %}true{% else %}false{% endif %}"
-            class="{% if !view_translated_only %}active{% endif %}">Both</button>
+            aria-pressed="{% if !self.view_mode.is_translated_only() %}true{% else %}false{% endif %}"
+            class="{% if !self.view_mode.is_translated_only() %}active{% endif %}">Both</button>
     <button type="button"
             hx-post="/api/view-mode/{{ session_id }}/{{ page + 1 }}/translated"
             hx-target="#viewer"
             hx-swap="outerHTML"
             hx-sync="#app:replace"
             hx-push-url="/view/{{ session_id }}/{{ page + 1 }}?mode=translated"
-            aria-pressed="{% if view_translated_only %}true{% else %}false{% endif %}"
-            class="{% if view_translated_only %}active{% endif %}">Translated</button>
+            aria-pressed="{% if self.view_mode.is_translated_only() %}true{% else %}false{% endif %}"
+            class="{% if self.view_mode.is_translated_only() %}active{% endif %}">Translated</button>
 </div>
 {% include "oob/translate_btn.html" %}
 {% include "oob/download_btn.html" %}
