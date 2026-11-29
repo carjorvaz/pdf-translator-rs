@@ -45,6 +45,10 @@ if [[ "$actual_md5" != "$expected_md5" ]]; then
   exit 1
 fi
 
-nix develop --command cargo run -p pdf-translator-core --example debug_overlay -- \
+nix develop --command env \
+  CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
+  CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}" \
+  CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
+  cargo run -p pdf-translator-core --example debug_overlay -- \
   "$pdf_path" "$output_path" 40
 printf 'fable regression output: %s\n' "$output_path"
