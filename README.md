@@ -1,5 +1,7 @@
 # PDF Translator
 
+> This project is in maintenance-only mode as a Rust + Nix CLI and self-hosted server for born-digital PDFs. If you want to translate scanned or figure-heavy books directly in your browser with no setup, use https://pdf.carlosvaz.com instead.
+
 A fast, local-first PDF translator with side-by-side viewing. Translate PDF documents page-by-page using local LLMs or cloud APIs while preserving the original layout with figures and images.
 
 > **Note**: This project was built almost entirely through AI-assisted development using [Claude Code](https://github.com/anthropics/claude-code). The human's role was primarily direction, feedback, and review rather than writing code directly.
