@@ -2,9 +2,8 @@ use std::fmt;
 
 use crate::error::Error;
 
-/// Validated 0-based page index guaranteed to fit in `0..i32::MAX` so both
-/// MuPDF's `i32` indexing and lopdf's 1-based `u32` page numbers cannot
-/// overflow.
+/// Validated 0-based page index guaranteed to fit in `0..i32::MAX` so signed
+/// `i32` indexing and `lopdf`'s 1-based `u32` page numbers cannot overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PageIndex(i32);
 

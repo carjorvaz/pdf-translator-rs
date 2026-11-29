@@ -6,6 +6,7 @@ mod layout;
 pub mod overlay;
 mod page_index;
 mod render;
+mod stext;
 pub mod subset;
 mod text;
 
@@ -17,6 +18,8 @@ pub use overlay::{
     extract_single_page_pdf,
 };
 pub use page_index::PageIndex;
-pub use render::{PageRenderer, PageSize, render_page_from_bytes};
+#[cfg(feature = "webp")]
+pub use render::render_single_page_webp;
+pub use render::{PageRenderer, PageSize, render_page_from_bytes, render_single_page_png};
 pub use subset::{SubsetFont, SubsetOutcome, SubsetTag, subset_truetype_font};
 pub use text::{LineStructure, SourceLineStructure, TextAlignment, TextBlock, TextExtractor};

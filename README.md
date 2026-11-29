@@ -23,6 +23,7 @@ Inspired by [pdf-translator-for-human](https://github.com/davideuler/pdf-transla
 - **Web Interface**: Side-by-side view of original and translated pages, translate on demand
 - **CLI Tool**: Batch translate entire documents with bounded page concurrency (`--concurrency`, default `4`, clamped to `1..=16`)
 - **OpenAI-compatible APIs**: Works with llama.cpp, DeepSeek, OpenAI, etc.
+- **Pure-Rust PDF backend**: Uses `hayro 0.9` (`hayro`, `hayro-interpret`, `hayro-syntax`) and `lopdf` with single-parse `Arc<Pdf>` rendering and structured text extraction — no C PDF library or embedded JavaScript runtime
 - **Output languages**: Latin-script targets, Greek, Russian, Ukrainian, Bulgarian, Arabic, Persian, Urdu, and Hebrew, with mixed RTL/LTR layout and TrueType font subsetting for compact PDFs
 
 ## Usage
@@ -59,7 +60,7 @@ nix run github:carjorvaz/pdf-translator-rs#cli -- input.pdf --pages 1-10 --sourc
 
 ### From source
 
-With Rust and the native dependencies installed, use the binaries' actual names:
+With Rust installed (plus `pkg-config` and OpenSSL on Linux, and a C compiler for `pdf-translator-web`'s WebP encoder — no C PDF library is required), use the binaries' actual names:
 
 ```bash
 cargo run --bin pdf-translator-web
@@ -187,7 +188,9 @@ identity-aware proxy with the same origin policy for multi-user deployments.
 
 ### Verification
 
-Native MuPDF and font dependencies are pinned by Nix. Run `./scripts/verify`
+PDF parsing, rendering, and text extraction use the pure-Rust `hayro 0.9` backend
+with bundled Noto fonts, while Nix pins the Rust toolchain and Poppler
+differential test oracles (`poppler-utils`). Run `./scripts/verify`
 for the local Nix-backed verification suite (`--quick` for fast edit loops,
 `--bench` or `--bench-json` to include the pipeline benchmark), `nix flake check`
 for a full Nix sandbox build and check, or `./scripts/visual-regression` for the
@@ -272,7 +275,7 @@ font builds are accepted only if they satisfy the same loader contract.
 
 - **Output scripts**: Latin, Greek, Cyrillic, Arabic, and Hebrew targets are exposed only with bundled-font coverage, HarfRust OpenType shaping, raster checks, and exact logical-text extraction tests. Noto Sans Symbols 2 supplies monochrome fallback glyphs for common symbols and punctuation; it is not an emoji or color-font renderer.
 - **Optional scripts**: CJK, Devanagari, and Thai remain unbundled to keep the default binary small. Their predefined experimental targets appear only with a validated local pack; vertical CJK, generic language claims, and color fonts remain unsupported.
-- **PDF text semantics**: Translated lines carry exact logical text in a uniquely marked PDF `ActualText` span, while shaped clusters retain `ToUnicode` mappings. This project's `TextExtractor` returns that logical text without duplicate visual glyph text; external extractors vary because the MuPDF bundled by `mupdf-rs` 0.4 predates `ActualText` support and newer MuPDF/Poppler releases still differ on mixed-bidi shaped spans.
+- **PDF text semantics**: Translated lines carry exact logical text in a uniquely marked `/PDFTranslator` `ActualText` span, while shaped clusters retain `ToUnicode` mappings. This project's pure-Rust `hayro-interpret` `TextExtractor` intercepts `/PDFTranslator` `ActualText` spans in-pass and returns exact logical text without duplicate visual glyph text (ignoring third-party `/Span` `ActualText` tags); external PDF extractors such as Poppler and MuPDF may still differ on mixed-bidi shaped spans.
 - **Text extraction**: Works best with PDFs that have embedded text. Scanned documents need OCR preprocessing (e.g., [Tesseract](https://github.com/tesseract-ocr/tesseract)).
 
 ## Design

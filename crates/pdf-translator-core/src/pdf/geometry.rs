@@ -4,7 +4,8 @@ use lopdf::{Document, Object, ObjectId};
 
 use crate::error::{Error, Result};
 
-/// Raw bounding box `(x0, y0, x1, y1)` in PDF/MuPDF coordinates.
+/// Raw bounding box `(x0, y0, x1, y1)` in normalized visible-page coordinates
+/// (top-left origin, y-down).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoundingBox {
     pub x0: f32,
@@ -28,23 +29,6 @@ impl BoundingBox {
 
     pub const fn as_array(self) -> [f32; 4] {
         [self.x0, self.y0, self.x1, self.y1]
-    }
-
-    pub const fn from_rect(rect: mupdf::Rect) -> Self {
-        Self {
-            x0: rect.x0,
-            y0: rect.y0,
-            x1: rect.x1,
-            y1: rect.y1,
-        }
-    }
-
-    pub const fn from_quad(quad: &mupdf::Quad) -> Self {
-        let x0 = quad.ul.x.min(quad.ur.x).min(quad.ll.x).min(quad.lr.x);
-        let y0 = quad.ul.y.min(quad.ur.y).min(quad.ll.y).min(quad.lr.y);
-        let x1 = quad.ul.x.max(quad.ur.x).max(quad.ll.x).max(quad.lr.x);
-        let y1 = quad.ul.y.max(quad.ur.y).max(quad.ll.y).max(quad.lr.y);
-        Self { x0, y0, x1, y1 }
     }
 }
 
@@ -239,7 +223,7 @@ impl PageGeometry {
         }
     }
 
-    /// Map normalized rotated MuPDF page space back to unrotated PDF user space.
+    /// Map normalized rotated page space back to unrotated PDF user space.
     pub const fn content_matrix(self) -> [f32; 6] {
         let [left, bottom, right, top] = self.visible_box.as_array();
         match self.rotation {

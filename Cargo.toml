@@ -26,7 +26,9 @@ thiserror = "2"
 anyhow = "1.0.103"
 
 # PDF processing
-mupdf = { version = "0.4", default-features = false, features = ["sys-lib"] }
+hayro = "0.9"
+hayro-interpret = "0.9"
+hayro-syntax = "0.9"
 lopdf = { git = "https://github.com/J-F-Liu/lopdf", rev = "8c454dd93d9c37e608c552a2b304d1d31d1cb2e1" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 webp = "0.3"

@@ -1,6 +1,6 @@
 //! PDF overlay creation for translation text.
 //!
-//! Lays overlays out in MuPDF's normalized visible-page space (top-left origin),
+//! Lays overlays out in normalized visible-page space (top-left origin),
 //! then maps them back through the effective `CropBox`/`MediaBox` origin and
 //! [`PageRotation`](super::geometry::PageRotation) before appending PDF content.
 //!
@@ -20,7 +20,7 @@ use lopdf::{Document, Object, ObjectId, Stream};
 use sha2::{Digest, Sha256};
 use tracing::info_span;
 
-use super::background::PageBackground;
+use super::background::{ExpandLimits, MAX_INK_EXPAND_PT, PageBackground};
 use super::font::{FontCollection, FontEncoding, FontId, ShapingSession};
 use super::geometry::{BoundingBox, PageGeometry, ValidRect};
 use super::layout::{PositionedLine, layout_text_with_session};
@@ -39,6 +39,7 @@ const MAX_FONT_SIZE: f32 = 36.0;
 const FIT_SEARCH_STEPS: usize = 14;
 const COVER_FIT_MARGIN: f32 = 0.5;
 const MIN_BLOCK_GAP: f32 = 8.0;
+const MIN_SEMANTIC_GROUP_GAP: f32 = 1.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct OverlayOptions {
@@ -107,14 +108,15 @@ impl PlacedLine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockPlacement {
     Anchored { group: Option<usize> },
-    Reflowed,
+    Reflowed { group: Option<usize> },
 }
 
 #[derive(Clone)]
 struct RenderBlock {
     /// Clipped opaque cover rectangle in local PDF page space.
     cover: ValidRect,
-    /// Original source bbox in MuPDF page coordinates for background sampling.
+    /// Original source bbox in normalized top-left page coordinates for
+    /// background sampling and ink-aware cover expansion.
     sample_bbox: ValidRect,
     placement: BlockPlacement,
     font_size: f32,
@@ -127,6 +129,8 @@ struct SourceExpansion {
     right: f32,
     max_width: f32,
     group: usize,
+    group_font_size: f32,
+    group_pitch: Option<f32>,
 }
 
 fn translated_line_count(translated: &str) -> usize {
@@ -171,17 +175,177 @@ fn source_expansions(overlays: &[TranslationOverlay]) -> Vec<Option<SourceExpans
         if group.members.len() < 3 || group.min_width > group.max_width * 0.8 {
             continue;
         }
+        let mut sizes: Vec<f32> = group
+            .members
+            .iter()
+            .map(|&idx| overlays[idx].font_size)
+            .filter(|size| size.is_finite() && *size > 0.0)
+            .collect();
+        sizes.sort_by(f32::total_cmp);
+        let group_font_size = sizes
+            .get(sizes.len() / 2)
+            .copied()
+            .unwrap_or(MIN_FONT_SIZE)
+            .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+
+        let mut line_tops: Vec<f32> = Vec::new();
+        for &idx in &group.members {
+            if let LineStructure::Semantic(rects) = overlays[idx].typed_line_structure() {
+                for rect in rects {
+                    line_tops.push(rect.y0());
+                }
+            }
+        }
+        line_tops.sort_by(f32::total_cmp);
+        let mut pitches: Vec<f32> = line_tops
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .filter(|&delta| delta > 1.0)
+            .collect();
+        pitches.sort_by(f32::total_cmp);
+        let group_pitch = pitches.get(pitches.len() / 2).copied();
+
         let expansion = SourceExpansion {
             left: group.left,
             right: group.right,
             max_width: group.max_width,
             group: group_id,
+            group_font_size,
+            group_pitch,
         };
         for member in group.members {
             expansions[member] = Some(expansion);
         }
     }
     expansions
+}
+
+fn anchored_slot_heights(
+    source_rects: &[ValidRect],
+    expansion: Option<SourceExpansion>,
+) -> Vec<f32> {
+    let mut slots = Vec::with_capacity(source_rects.len());
+    let mut last_pitch: Option<f32> = expansion.and_then(|exp| exp.group_pitch);
+
+    for index in 0..source_rects.len() {
+        let height = source_rects[index].height();
+        let slot = if let Some(next) = source_rects.get(index + 1) {
+            let pitch = (next.y0() - source_rects[index].y0()).max(height);
+            last_pitch = Some(pitch);
+            pitch
+        } else if let Some(pitch) = last_pitch {
+            pitch.min(height * 1.45).max(height)
+        } else {
+            height * 1.35
+        };
+        slots.push(slot);
+    }
+    slots
+}
+
+#[allow(clippy::similar_names, clippy::too_many_arguments)]
+fn try_source_anchored_at_size(
+    overlay: &TranslationOverlay,
+    source_rects: &[ValidRect],
+    slot_heights: &[f32],
+    page_box: ValidRect,
+    clipped: ValidRect,
+    font_size: f32,
+    language: Option<&str>,
+    session: &ShapingSession<'_>,
+    expansion: Option<SourceExpansion>,
+) -> Result<Option<Vec<PlacedLine>>> {
+    let page_left = page_box.x0();
+    let page_top = page_box.y1();
+    let page_width = page_box.width();
+    let rect_left = page_left + clipped.x0();
+    let rect_right = page_left + clipped.x1();
+    let mut placed = Vec::with_capacity(source_rects.len());
+    let mut pending_actual_text = String::new();
+
+    let (layout_left, layout_right, layout_width) = expansion.map_or(
+        (rect_left, rect_right, rect_right - rect_left),
+        |expansion| {
+            let group_left = page_left + expansion.left.clamp(0.0, page_width);
+            let group_right = page_left + expansion.right.clamp(0.0, page_width);
+            (
+                group_left,
+                group_right,
+                expansion.max_width.min(group_right - group_left),
+            )
+        },
+    );
+    if layout_width <= 0.0 {
+        return Ok(None);
+    }
+
+    for segment in overlay.translated.split_inclusive('\n') {
+        let visible = segment.trim_end_matches(['\r', '\n']);
+        if visible.trim().is_empty() {
+            pending_actual_text.push_str(segment);
+            continue;
+        }
+
+        let line_idx = placed.len();
+        let source = source_rects[line_idx];
+        let slot_height = slot_heights[line_idx];
+        let source_left = page_left + source.x0().clamp(clipped.x0(), clipped.x1());
+        let source_right = page_left + source.x1().clamp(clipped.x0(), clipped.x1());
+        if source_left >= source_right {
+            return Ok(None);
+        }
+        let source_center = f32::midpoint(source_left, source_right);
+
+        let mut shaped =
+            layout_text_with_session(visible, layout_width, font_size, language, session)?;
+        if shaped.len() != 1 {
+            return Ok(None);
+        }
+        let Some(mut line) = shaped.pop() else {
+            return Ok(None);
+        };
+        if line.ascent + line.descent > slot_height + 0.001 {
+            return Ok(None);
+        }
+
+        pending_actual_text.push_str(segment);
+        line.logical_text = std::mem::take(&mut pending_actual_text);
+        let x = match overlay.alignment {
+            TextAlignment::Left if line.is_rtl => source_right - line.width,
+            TextAlignment::Left => source_left,
+            TextAlignment::Center => line.width.mul_add(-0.5, source_center),
+            TextAlignment::Right => source_right - line.width,
+        };
+        if x < layout_left - 0.001 || x + line.width > layout_right + 0.001 {
+            return Ok(None);
+        }
+
+        let source_top = source.y0().clamp(clipped.y0(), clipped.y1());
+        let source_bottom = source.y1().clamp(clipped.y0(), clipped.y1());
+        let source_mid_y = page_top - f32::midpoint(source_top, source_bottom);
+        let baseline_y = (line.ascent - line.descent)
+            .mul_add(-0.5, source_mid_y)
+            .min(page_top - line.ascent);
+        placed.push(PlacedLine {
+            line,
+            x,
+            baseline_y,
+        });
+    }
+    if !pending_actual_text.is_empty()
+        && let Some(last) = placed.last_mut()
+    {
+        last.line.logical_text.push_str(&pending_actual_text);
+    }
+
+    // Ensure consecutive placed lines inside the block never overlap vertically.
+    for pair in placed.windows(2) {
+        if pair[1].top_y() > pair[0].bottom_y() + 0.001 {
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(placed))
 }
 
 #[allow(clippy::similar_names, clippy::too_many_arguments)]
@@ -193,7 +357,7 @@ fn source_anchored_layout(
     language: Option<&str>,
     session: &ShapingSession<'_>,
     expansion: Option<SourceExpansion>,
-) -> Result<Option<Vec<PlacedLine>>> {
+) -> Result<Option<(Vec<PlacedLine>, f32)>> {
     let source_rects = match overlay.typed_line_structure() {
         LineStructure::Semantic(rects) => rects,
         LineStructure::Visual => {
@@ -218,77 +382,66 @@ fn source_anchored_layout(
         return Ok(None);
     }
 
-    let page_left = page_box.x0();
-    let page_top = page_box.y1();
-    let page_width = page_box.width();
-    let rect_left = page_left + clipped.x0();
-    let rect_right = page_left + clipped.x1();
-    let mut placed = Vec::with_capacity(translated_count);
-    let mut pending_actual_text = String::new();
+    let slot_heights = anchored_slot_heights(&source_rects, expansion);
 
-    for segment in overlay.translated.split_inclusive('\n') {
-        let visible = segment.trim_end_matches(['\r', '\n']);
-        if visible.trim().is_empty() {
-            pending_actual_text.push_str(segment);
-            continue;
-        }
-
-        let source = source_rects[placed.len()];
-        let source_left = page_left + source.x0().clamp(clipped.x0(), clipped.x1());
-        let source_right = page_left + source.x1().clamp(clipped.x0(), clipped.x1());
-        if source_left >= source_right {
-            return Ok(None);
-        }
-        let source_center = f32::midpoint(source_left, source_right);
-        let (layout_left, layout_right, layout_width) = expansion.map_or(
-            (rect_left, rect_right, rect_right - rect_left),
-            |expansion| {
-                let group_left = page_left + expansion.left.clamp(0.0, page_width);
-                let group_right = page_left + expansion.right.clamp(0.0, page_width);
-                (
-                    group_left,
-                    group_right,
-                    expansion.max_width.min(group_right - group_left),
-                )
-            },
-        );
-        if layout_width <= 0.0 {
-            return Ok(None);
-        }
-        let mut shaped =
-            layout_text_with_session(visible, layout_width, font_size, language, session)?;
-        if shaped.len() != 1 {
-            return Ok(None);
-        }
-        let Some(mut line) = shaped.pop() else {
-            return Ok(None);
-        };
-        pending_actual_text.push_str(segment);
-        line.logical_text = std::mem::take(&mut pending_actual_text);
-        let x = match overlay.alignment {
-            TextAlignment::Left if line.is_rtl => source_right - line.width,
-            TextAlignment::Left => source_left,
-            TextAlignment::Center => line.width.mul_add(-0.5, source_center),
-            TextAlignment::Right => source_right - line.width,
-        };
-        if x < layout_left - 0.001 || x + line.width > layout_right + 0.001 {
-            return Ok(None);
-        }
-        let source_top = source.y0().clamp(clipped.y0(), clipped.y1());
-        let baseline_y = page_top - source_top - line.ascent;
-        placed.push(PlacedLine {
-            line,
-            x,
-            baseline_y,
-        });
-    }
-    if !pending_actual_text.is_empty()
-        && let Some(last) = placed.last_mut()
-    {
-        last.line.logical_text.push_str(&pending_actual_text);
+    if let Some(placed) = try_source_anchored_at_size(
+        overlay,
+        &source_rects,
+        &slot_heights,
+        page_box,
+        clipped,
+        font_size,
+        language,
+        session,
+        expansion,
+    )? {
+        return Ok(Some((placed, font_size)));
     }
 
-    Ok(Some(placed))
+    // Smoothly bisect font size downward so tight translated lines remain
+    // anchored in their source bands instead of snapping out to reflow.
+    let Some(mut best_placed) = try_source_anchored_at_size(
+        overlay,
+        &source_rects,
+        &slot_heights,
+        page_box,
+        clipped,
+        MIN_FONT_SIZE,
+        language,
+        session,
+        expansion,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let mut low = MIN_FONT_SIZE;
+    let mut high = font_size;
+    for _ in 0..FIT_SEARCH_STEPS {
+        let candidate = f32::midpoint(low, high);
+        #[allow(clippy::float_cmp)]
+        if candidate == low || candidate == high {
+            break;
+        }
+        if let Some(placed) = try_source_anchored_at_size(
+            overlay,
+            &source_rects,
+            &slot_heights,
+            page_box,
+            clipped,
+            candidate,
+            language,
+            session,
+            expansion,
+        )? {
+            low = candidate;
+            best_placed = placed;
+        } else {
+            high = candidate;
+        }
+    }
+
+    Ok(Some((best_placed, low)))
 }
 
 impl RenderBlock {
@@ -323,16 +476,15 @@ impl RenderBlock {
                 )
             })?;
 
+        let group = expansion.map(|value| value.group);
         let anchored = source_anchored_layout(
             overlay, page_box, clipped, font_size, language, session, expansion,
         )?;
-        let (lines, placement, font_size) = if let Some(placed_lines) = anchored {
+        let (lines, placement, font_size) = if let Some((placed_lines, fitted_size)) = anchored {
             (
                 placed_lines,
-                BlockPlacement::Anchored {
-                    group: expansion.map(|value| value.group),
-                },
-                font_size,
+                BlockPlacement::Anchored { group },
+                fitted_size,
             )
         } else {
             let FittedBlock {
@@ -369,7 +521,7 @@ impl RenderBlock {
                     }
                 })
                 .collect();
-            (placed_lines, BlockPlacement::Reflowed, font_size)
+            (placed_lines, BlockPlacement::Reflowed { group }, font_size)
         };
 
         Ok(Self {
@@ -381,10 +533,16 @@ impl RenderBlock {
         })
     }
 
-    const fn source_group(&self) -> Option<usize> {
+    const fn anchored_group(&self) -> Option<usize> {
         match self.placement {
             BlockPlacement::Anchored { group } => group,
-            BlockPlacement::Reflowed => None,
+            BlockPlacement::Reflowed { .. } => None,
+        }
+    }
+
+    const fn semantic_group(&self) -> Option<usize> {
+        match self.placement {
+            BlockPlacement::Anchored { group } | BlockPlacement::Reflowed { group } => group,
         }
     }
 
@@ -524,17 +682,28 @@ fn adjust_blocks_to_prevent_overlap(blocks: &mut [RenderBlock]) {
         let (preceding, current) = blocks.split_at_mut(index);
         let block = &mut current[0];
         let (block_left, block_right) = block.text_horizontal_bounds();
-        let block_group = block.source_group();
+        let block_anchored_group = block.anchored_group();
+        let block_semantic_group = block.semantic_group();
         let highest_allowed_top = preceding
             .iter()
-            .filter(|other| {
-                if block_group.is_some() && block_group == other.source_group() {
-                    return false;
+            .filter_map(|other| {
+                if block_anchored_group.is_some() && block_anchored_group == other.anchored_group()
+                {
+                    return None;
                 }
                 let (other_left, other_right) = other.text_horizontal_bounds();
-                block_left < other_right && other_left < block_right
+                if !(block_left < other_right && other_left < block_right) {
+                    return None;
+                }
+                let gap = if block_semantic_group.is_some()
+                    && block_semantic_group == other.semantic_group()
+                {
+                    MIN_SEMANTIC_GROUP_GAP
+                } else {
+                    MIN_BLOCK_GAP
+                };
+                Some(other.text_bottom_y() - gap)
             })
-            .map(|other| other.text_bottom_y() - MIN_BLOCK_GAP)
             .reduce(f32::min);
 
         if let Some(highest_allowed_top) = highest_allowed_top
@@ -543,6 +712,60 @@ fn adjust_blocks_to_prevent_overlap(blocks: &mut [RenderBlock]) {
             block.move_text(highest_allowed_top - block.text_top_y());
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn harmonize_anchored_groups(
+    blocks: &mut [RenderBlock],
+    overlays: &[TranslationOverlay],
+    expansions: &[Option<SourceExpansion>],
+    page_box: ValidRect,
+    language: Option<&str>,
+    session: &ShapingSession<'_>,
+) -> Result<()> {
+    let mut group_min_size: BTreeMap<usize, f32> = BTreeMap::new();
+    let mut broken_groups: HashSet<usize> = HashSet::new();
+
+    for (candidate, block) in expansions.iter().zip(blocks.iter()) {
+        if let Some(expansion) = candidate {
+            if block.anchored_group() == Some(expansion.group) {
+                group_min_size
+                    .entry(expansion.group)
+                    .and_modify(|min_size| *min_size = min_size.min(block.font_size))
+                    .or_insert(block.font_size);
+            } else {
+                broken_groups.insert(expansion.group);
+            }
+        }
+    }
+
+    for (idx, (candidate, block)) in expansions.iter().zip(blocks.iter_mut()).enumerate() {
+        let Some(expansion) = candidate else {
+            continue;
+        };
+        if broken_groups.contains(&expansion.group) {
+            if let BlockPlacement::Anchored { group: Some(_) } = block.placement {
+                block.placement = BlockPlacement::Reflowed {
+                    group: Some(expansion.group),
+                };
+            }
+            continue;
+        }
+        if let Some(&target_size) = group_min_size.get(&expansion.group)
+            && block.font_size > target_size + 0.05
+        {
+            *block = RenderBlock::from_overlay_with_expansion(
+                &overlays[idx],
+                page_box,
+                target_size,
+                language,
+                session,
+                Some(*expansion),
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -560,13 +783,15 @@ fn build_render_blocks(
         .iter()
         .enumerate()
         .map(|(idx, overlay)| {
-            let requested = font_size_override.unwrap_or(overlay.font_size);
-            if !requested.is_finite() {
+            let base_size = font_size_override
+                .or_else(|| expansions[idx].map(|exp| exp.group_font_size))
+                .unwrap_or(overlay.font_size);
+            if !base_size.is_finite() {
                 return Err(Error::PdfOverlay(
                     "Translation font size must be finite".to_string(),
                 ));
             }
-            let font_size = (requested * scale).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            let font_size = (base_size * scale).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
             if let Some(Some(capped)) = cached_caps.get(idx)
                 && font_size >= capped.font_size + 0.01
             {
@@ -583,25 +808,14 @@ fn build_render_blocks(
         })
         .collect::<Result<_>>()?;
 
-    // Group anchoring is atomic at a given font scale: if any member fell back
-    // to reflow, restore normal collision handling for the entire group.
-    let mut broken_groups = HashSet::new();
-    for (candidate, block) in expansions.iter().zip(&blocks) {
-        if let Some(expansion) = candidate
-            && block.source_group() != Some(expansion.group)
-        {
-            broken_groups.insert(expansion.group);
-        }
-    }
-    if !broken_groups.is_empty() {
-        for block in &mut blocks {
-            if let Some(group) = block.source_group()
-                && broken_groups.contains(&group)
-            {
-                block.placement = BlockPlacement::Anchored { group: None };
-            }
-        }
-    }
+    harmonize_anchored_groups(
+        &mut blocks,
+        overlays,
+        expansions,
+        page_box,
+        language,
+        session,
+    )?;
 
     adjust_blocks_to_prevent_overlap(&mut blocks);
     Ok(blocks)
@@ -658,7 +872,9 @@ fn layout_blocks_to_page_with_fonts(
         .iter()
         .enumerate()
         .map(|(idx, overlay)| {
-            let requested = font_size_override.unwrap_or(overlay.font_size);
+            let requested = font_size_override
+                .or_else(|| expansions[idx].map(|exp| exp.group_font_size))
+                .unwrap_or(overlay.font_size);
             if !requested.is_finite() {
                 return Err(Error::PdfOverlay(
                     "Translation font size must be finite".to_string(),
@@ -678,34 +894,27 @@ fn layout_blocks_to_page_with_fonts(
 
     let cached_caps: Vec<Option<RenderBlock>> = overlays
         .iter()
+        .enumerate()
         .zip(&initial_blocks)
-        .map(|(overlay, block)| {
+        .map(|((idx, overlay), block)| {
             let requested = font_size_override
+                .or_else(|| expansions[idx].map(|exp| exp.group_font_size))
                 .unwrap_or(overlay.font_size)
                 .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-            (matches!(block.placement, BlockPlacement::Reflowed)
+            (matches!(block.placement, BlockPlacement::Reflowed { group: None })
                 && block.font_size + 0.01 < requested)
                 .then(|| block.clone())
         })
         .collect();
 
-    let mut broken_groups = HashSet::new();
-    for (candidate, block) in expansions.iter().zip(&initial_blocks) {
-        if let Some(expansion) = candidate
-            && block.source_group() != Some(expansion.group)
-        {
-            broken_groups.insert(expansion.group);
-        }
-    }
-    if !broken_groups.is_empty() {
-        for block in &mut initial_blocks {
-            if let Some(group) = block.source_group()
-                && broken_groups.contains(&group)
-            {
-                block.placement = BlockPlacement::Anchored { group: None };
-            }
-        }
-    }
+    harmonize_anchored_groups(
+        &mut initial_blocks,
+        overlays,
+        &expansions,
+        page_box,
+        language,
+        &session,
+    )?;
     adjust_blocks_to_prevent_overlap(&mut initial_blocks);
     let mut blocks = initial_blocks;
 
@@ -911,24 +1120,50 @@ impl PdfOverlay {
 
         // Draw all opaque covers first so translated text in later blocks is
         // never obscured by another block's cover.
-        for block in &blocks {
-            let [red, green, blue] =
-                background.map_or([1.0, 1.0, 1.0], |page| page.cover_rgb(block.sample_bbox));
+        let clipped_samples: Vec<Option<ValidRect>> = blocks
+            .iter()
+            .map(|block| {
+                block
+                    .sample_bbox
+                    .clip_to(page_box.width(), page_box.height())
+            })
+            .collect();
+        for (idx, block) in blocks.iter().enumerate() {
+            let (cover_rect, fill_rgb) = if let Some(page) = background
+                && let Some(sample) = clipped_samples[idx]
+            {
+                let limits = cover_expand_limits(idx, sample, &clipped_samples, page_box);
+                let expanded_sample = page.expand_cover_for_ink(sample, limits);
+                let expanded_clipped = expanded_sample
+                    .clip_to(page_box.width(), page_box.height())
+                    .unwrap_or(sample);
+                let x = page_box.x0() + expanded_clipped.x0();
+                let bottom_y = page_box.y1() - expanded_clipped.y1();
+                let cover = ValidRect::try_new(
+                    x,
+                    bottom_y,
+                    x + expanded_clipped.width(),
+                    bottom_y + expanded_clipped.height(),
+                )
+                .unwrap_or(block.cover);
+                (cover, page.cover_rgb(expanded_clipped))
+            } else {
+                (block.cover, [1.0, 1.0, 1.0])
+            };
+            let [red, green, blue] = fill_rgb;
             let _ = writeln!(content, "{red} {green} {blue} rg");
             let _ = writeln!(
                 content,
                 "{} {} {} {} re f",
-                block.cover.x0(),
-                block.cover.y0(),
-                block.cover.width(),
-                block.cover.height()
+                cover_rect.x0(),
+                cover_rect.y0(),
+                cover_rect.width(),
+                cover_rect.height()
             );
         }
 
         let [r, g, b] = NormalizedRgb::from(self.options.text_color).as_f32_triple();
         let _ = writeln!(content, "{r} {g} {b} rg");
-        // Reset text rendering mode to fill (0); OCR layers often leave invisible mode (3).
-        content.push_str("0 Tr\n");
 
         for block in &blocks {
             for placed in &block.lines {
@@ -937,7 +1172,9 @@ impl PdfOverlay {
                     "/Span << /PDFTranslator true /ActualText <{}> >> BDC",
                     actual_text_hex(&placed.line.logical_text)
                 );
-                content.push_str("BT\n");
+                // Reset all inherited PDF text-state parameters (OCR and prior streams
+                // frequently leave non-default Tz/Tr/Tc/Tw/Ts outside q/Q).
+                content.push_str("BT\n0 Tc 0 Tw 100 Tz 0 TL 0 Tr 0 Ts\n");
                 let mut active_font: Option<(FontId, u32)> = None;
                 for glyph in &placed.line.glyphs {
                     debug_assert!(glyph.x_advance.is_finite() && glyph.y_advance.is_finite());
@@ -1043,6 +1280,50 @@ pub fn extract_single_page_pdf(pdf_bytes: &[u8], page_index: PageIndex) -> Resul
     doc.save_to(&mut output)
         .map_err(|e| Error::PdfSave(format!("Failed to save single-page PDF: {e}")))?;
     Ok(output)
+}
+
+fn cover_expand_limits(
+    index: usize,
+    sample: ValidRect,
+    all_samples: &[Option<ValidRect>],
+    page_box: ValidRect,
+) -> ExpandLimits {
+    let mut left = MAX_INK_EXPAND_PT.min(sample.x0());
+    let mut top = MAX_INK_EXPAND_PT.min(sample.y0());
+    let mut right = MAX_INK_EXPAND_PT.min((page_box.width() - sample.x1()).max(0.0));
+    let mut bottom = MAX_INK_EXPAND_PT.min((page_box.height() - sample.y1()).max(0.0));
+
+    for (other_idx, other) in all_samples.iter().enumerate() {
+        if other_idx == index {
+            continue;
+        }
+        let Some(other) = *other else {
+            continue;
+        };
+        if sample.x0() < other.x1() && other.x0() < sample.x1() {
+            if other.y1() <= sample.y0() {
+                top = top.min(((sample.y0() - other.y1()) * 0.5).max(0.0));
+            }
+            if sample.y1() <= other.y0() {
+                bottom = bottom.min(((other.y0() - sample.y1()) * 0.5).max(0.0));
+            }
+        }
+        if sample.y0() < other.y1() && other.y0() < sample.y1() {
+            if other.x1() <= sample.x0() {
+                left = left.min(((sample.x0() - other.x1()) * 0.5).max(0.0));
+            }
+            if sample.x1() <= other.x0() {
+                right = right.min(((other.x0() - sample.x1()) * 0.5).max(0.0));
+            }
+        }
+    }
+
+    ExpandLimits {
+        left,
+        right,
+        top,
+        bottom,
+    }
 }
 
 fn actual_text_hex(text: &str) -> String {

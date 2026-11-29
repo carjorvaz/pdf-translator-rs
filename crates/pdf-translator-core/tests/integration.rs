@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use lopdf::{Dictionary, Document as LoDocument, Object, Stream};
 use pdf_translator_core::{
     AppConfig, Error, FontPackConfig, FontPackKind, Lang, OverlayOptions, PageIndex, PdfDocument,
-    PdfOverlay, PdfTranslator, Result, Translator, TranslatorCacheIdentity,
+    PdfOverlay, PdfTranslator, Result, TextColor, Translator, TranslatorCacheIdentity,
     pdf::{BoundingBox, PageRenderer, SourceLineStructure, TextAlignment, TranslationOverlay},
     translator::TranslatorInfo,
 };
@@ -1288,7 +1288,7 @@ async fn page_promoted_group_sends_preserved_newlines_to_translator() {
 fn prose_visual_wraps_join_text_but_retain_real_line_regions() {
     let doc = PdfDocument::from_bytes(text_lines_pdf(&[
         (40.0, 250.0, "Ordinary prose reaches the column edge"),
-        (40.0, 231.0, "and MuPDF reports another visual line"),
+        (40.0, 231.0, "and hayro reports another visual line"),
         (40.0, 212.0, "before the paragraph ends."),
     ]))
     .expect("prose PDF opens");
@@ -1299,7 +1299,7 @@ fn prose_visual_wraps_join_text_but_retain_real_line_regions() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(
         blocks[0].text,
-        "Ordinary prose reaches the column edge and MuPDF reports another visual line before the paragraph ends."
+        "Ordinary prose reaches the column edge and hayro reports another visual line before the paragraph ends."
     );
     assert_eq!(blocks[0].line_bboxes.len(), 3);
 }
@@ -1698,4 +1698,395 @@ fn test_invalid_pdf_bytes() {
 fn test_empty_pdf_bytes() {
     let result = PdfDocument::from_bytes(vec![]);
     assert!(result.is_err(), "Should fail for empty PDF bytes");
+}
+
+#[test]
+fn leaked_pdf_text_state_does_not_squish_overlay_text() {
+    let clean_pdf = blank_pdf();
+
+    // Build an identical PDF whose content stream leaves unbalanced horizontal
+    // scaling (50 Tz), char/word spacing, invisible render mode (3 Tr), and rise
+    // outside any q/Q pair, mimicking archive.org OCR streams.
+    let mut leaked_doc = LoDocument::load_mem(&clean_pdf).expect("blank PDF parses");
+    let page_id = *leaked_doc.get_pages().values().next().expect("page 1");
+    let leak_stream_id = leaked_doc.add_object(Stream::new(
+        Dictionary::new(),
+        b"50 Tz 4 Tc 8 Tw 3 Tr 5 Ts\n".to_vec(),
+    ));
+    leaked_doc
+        .get_object_mut(page_id)
+        .expect("page object")
+        .as_dict_mut()
+        .expect("page dict")
+        .set("Contents", Object::Reference(leak_stream_id));
+    let mut leaked_pdf = Vec::new();
+    leaked_doc
+        .save_to(&mut leaked_pdf)
+        .expect("leaked PDF saves");
+
+    let overlay = TranslationOverlay {
+        bbox: BoundingBox::new(40.0, 40.0, 340.0, 100.0),
+        translated: "The cicada having sung".to_string(),
+        font_size: 14.0,
+        alignment: TextAlignment::Left,
+        source_line_bboxes: Vec::new(),
+        source_line_structure: SourceLineStructure::Visual,
+    };
+    let engine = PdfOverlay::new(OverlayOptions {
+        text_color: TextColor::blue(),
+        language: Some("en".to_string()),
+        ..Default::default()
+    });
+
+    let clean_out = engine
+        .apply_overlays(
+            &clean_pdf,
+            PageIndex::new(0),
+            std::slice::from_ref(&overlay),
+        )
+        .expect("clean overlay");
+    let leaked_out = engine
+        .apply_overlays(&leaked_pdf, PageIndex::new(0), &[overlay])
+        .expect("leaked overlay");
+
+    let measure_blue = |bytes: Vec<u8>| {
+        let doc = PdfDocument::from_bytes(bytes).expect("open overlaid PDF");
+        let img = PageRenderer::with_scale(&doc, 2.0)
+            .render_page_rgb(PageIndex::new(0))
+            .expect("render overlaid PDF");
+        let mut count = 0_usize;
+        let mut min_x = u32::MAX;
+        let mut max_x = 0_u32;
+        for (x, _, px) in img.enumerate_pixels() {
+            if i16::from(px.0[2]) > 100
+                && i16::from(px.0[2]) - i16::from(px.0[0]) > 45
+                && i16::from(px.0[2]) - i16::from(px.0[1]) > 45
+            {
+                count += 1;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            }
+        }
+        (count, min_x, max_x)
+    };
+
+    let (clean_count, clean_min_x, clean_max_x) = measure_blue(clean_out);
+    let (leaked_count, leaked_min_x, leaked_max_x) = measure_blue(leaked_out);
+    assert!(clean_count > 200, "control overlay must render blue ink");
+    assert_eq!(
+        (leaked_count, leaked_min_x, leaked_max_x),
+        (clean_count, clean_min_x, clean_max_x),
+        "unbalanced 50 Tz / Tc / Tw / Tr / Ts leaked into overlay rendering"
+    );
+}
+
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const SHIFTS: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const TABLE: [u32; 64] = [
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
+        0xeb86_d391,
+    ];
+
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut state = [0x6745_2301_u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    for chunk in msg.chunks_exact(64) {
+        let mut words = [0_u32; 16];
+        for (word, bytes) in words.iter_mut().zip(chunk.chunks_exact(4)) {
+            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        let [mut aa, mut bb, mut cc, mut dd] = state;
+        for round in 0..64_usize {
+            let (func, word_idx) = match round {
+                0..=15 => ((bb & cc) | (!bb & dd), round),
+                16..=31 => ((dd & bb) | (!dd & cc), (5 * round + 1) % 16),
+                32..=47 => (bb ^ cc ^ dd, (3 * round + 5) % 16),
+                _ => (cc ^ (bb | !dd), (7 * round) % 16),
+            };
+            let temp = dd;
+            dd = cc;
+            cc = bb;
+            bb = bb.wrapping_add(
+                aa.wrapping_add(func)
+                    .wrapping_add(TABLE[round])
+                    .wrapping_add(words[word_idx])
+                    .rotate_left(SHIFTS[round]),
+            );
+            aa = temp;
+        }
+        state[0] = state[0].wrapping_add(aa);
+        state[1] = state[1].wrapping_add(bb);
+        state[2] = state[2].wrapping_add(cc);
+        state[3] = state[3].wrapping_add(dd);
+    }
+
+    let mut out = [0_u8; 16];
+    for (dst, word) in out.chunks_exact_mut(4).zip(state) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+fn rc4_crypt(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut sbox = [0_u8; 256];
+    for (idx, slot) in sbox.iter_mut().enumerate() {
+        *slot = u8::try_from(idx).expect("0..256 fits in u8");
+    }
+    let mut swap_idx = 0_usize;
+    for idx in 0..256_usize {
+        swap_idx = (swap_idx + usize::from(sbox[idx]) + usize::from(key[idx % key.len()])) & 0xFF;
+        sbox.swap(idx, swap_idx);
+    }
+    let mut stream_i = 0_usize;
+    let mut stream_j = 0_usize;
+    data.iter()
+        .map(|&byte| {
+            stream_i = (stream_i + 1) & 0xFF;
+            stream_j = (stream_j + usize::from(sbox[stream_i])) & 0xFF;
+            sbox.swap(stream_i, stream_j);
+            let keystream =
+                sbox[(usize::from(sbox[stream_i]) + usize::from(sbox[stream_j])) & 0xFF];
+            byte ^ keystream
+        })
+        .collect()
+}
+
+fn rc4_128_encrypted_blank_pdf(user_password: &[u8], owner_password: &[u8]) -> Vec<u8> {
+    const PDF_PADDING: [u8; 32] = [
+        0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01,
+        0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53,
+        0x69, 0x7A,
+    ];
+    let pad_password = |pw: &[u8]| -> [u8; 32] {
+        let mut out = [0_u8; 32];
+        let copy_len = pw.len().min(32);
+        out[..copy_len].copy_from_slice(&pw[..copy_len]);
+        out[copy_len..].copy_from_slice(&PDF_PADDING[..32 - copy_len]);
+        out
+    };
+
+    let file_id = [0xAA_u8; 16];
+    let permissions: i32 = -4;
+
+    // PDF 1.7 Algorithm 3 (R=3, 128-bit): compute /O.
+    let mut owner_hash = md5_digest(&pad_password(owner_password));
+    for _ in 0..50 {
+        owner_hash = md5_digest(&owner_hash);
+    }
+    let mut owner_entry = rc4_crypt(&owner_hash, &pad_password(user_password));
+    for round in 1..=19_u8 {
+        let round_key: Vec<u8> = owner_hash.iter().map(|&byte| byte ^ round).collect();
+        owner_entry = rc4_crypt(&round_key, &owner_entry);
+    }
+
+    // PDF 1.7 Algorithm 2 (R=3, 128-bit): compute file encryption key.
+    let mut key_input = Vec::with_capacity(84);
+    key_input.extend_from_slice(&pad_password(user_password));
+    key_input.extend_from_slice(&owner_entry);
+    key_input.extend_from_slice(&permissions.to_le_bytes());
+    key_input.extend_from_slice(&file_id);
+    let mut file_key = md5_digest(&key_input);
+    for _ in 0..50 {
+        file_key = md5_digest(&file_key);
+    }
+
+    // PDF 1.7 Algorithm 5 (R=3, 128-bit): compute /U.
+    let mut u_input = Vec::with_capacity(48);
+    u_input.extend_from_slice(&PDF_PADDING);
+    u_input.extend_from_slice(&file_id);
+    let mut user_entry = rc4_crypt(&file_key, &md5_digest(&u_input));
+    for round in 1..=19_u8 {
+        let round_key: Vec<u8> = file_key.iter().map(|&byte| byte ^ round).collect();
+        user_entry = rc4_crypt(&round_key, &user_entry);
+    }
+    user_entry.extend_from_slice(&[0_u8; 16]);
+
+    let mut doc = LoDocument::load_mem(&blank_pdf()).expect("blank PDF parses");
+    let encrypt_id = doc.add_object(Dictionary::from_iter([
+        ("Filter", Object::Name(b"Standard".to_vec())),
+        ("V", Object::Integer(2)),
+        ("R", Object::Integer(3)),
+        ("Length", Object::Integer(128)),
+        ("P", Object::Integer(i64::from(permissions))),
+        (
+            "O",
+            Object::String(owner_entry, lopdf::StringFormat::Hexadecimal),
+        ),
+        (
+            "U",
+            Object::String(user_entry, lopdf::StringFormat::Hexadecimal),
+        ),
+    ]));
+    doc.trailer.set("Encrypt", Object::Reference(encrypt_id));
+    doc.trailer.set(
+        "ID",
+        Object::Array(vec![
+            Object::String(file_id.to_vec(), lopdf::StringFormat::Hexadecimal),
+            Object::String(file_id.to_vec(), lopdf::StringFormat::Hexadecimal),
+        ]),
+    );
+    let mut encrypted_bytes = Vec::new();
+    doc.save_to(&mut encrypted_bytes)
+        .expect("encrypted PDF saves");
+    encrypted_bytes
+}
+
+#[test]
+fn encrypted_pdf_trailer_is_rejected_by_from_bytes() {
+    let empty_pw_pdf = rc4_128_encrypted_blank_pdf(b"", b"owner");
+    assert!(
+        hayro_syntax::Pdf::new(Arc::new(empty_pw_pdf.clone())).is_ok(),
+        "empty-user-password RC4-128 PDF must be accepted by hayro_syntax::Pdf::new"
+    );
+    let empty_pw_err = PdfDocument::from_bytes(empty_pw_pdf)
+        .expect_err("empty-user-password encrypted PDF must be rejected");
+    assert!(
+        empty_pw_err.to_string().contains("Encrypted"),
+        "expected Encrypted error for empty-user-password PDF, got: {empty_pw_err}"
+    );
+
+    let secret_pw_pdf = rc4_128_encrypted_blank_pdf(b"secret", b"owner");
+    assert!(
+        hayro_syntax::Pdf::new(Arc::new(secret_pw_pdf.clone())).is_err(),
+        "user-password RC4-128 PDF must fail default empty-password open"
+    );
+    assert!(
+        hayro_syntax::Pdf::new_with_password(Arc::new(secret_pw_pdf.clone()), "secret").is_ok(),
+        "user-password RC4-128 PDF must open with its matching password"
+    );
+    let secret_pw_err = PdfDocument::from_bytes(secret_pw_pdf)
+        .expect_err("user-password encrypted PDF must be rejected");
+    assert!(
+        secret_pw_err.to_string().contains("Encrypted"),
+        "expected Encrypted error for user-password PDF, got: {secret_pw_err}"
+    );
+}
+
+#[test]
+fn unclosed_marked_content_in_source_does_not_suppress_translation_spans() {
+    let mut doc = LoDocument::load_mem(&blank_pdf()).expect("blank PDF parses");
+    let page_id = *doc.get_pages().values().next().expect("page 1");
+    let unclosed_stream_id = doc.add_object(Stream::new(
+        Dictionary::new(),
+        b"/Artifact BMC\n/P << /MCID 0 >> BDC\n".to_vec(),
+    ));
+    doc.get_object_mut(page_id)
+        .expect("page object")
+        .as_dict_mut()
+        .expect("page dict")
+        .set("Contents", Object::Reference(unclosed_stream_id));
+    let mut malformed_pdf = Vec::new();
+    doc.save_to(&mut malformed_pdf)
+        .expect("malformed marked-content PDF saves");
+
+    let first_text = "مَرْحَبًا بالعالم";
+    let second_text = "Žlutý café";
+    let overlays = vec![
+        TranslationOverlay {
+            bbox: BoundingBox::new(40.0, 40.0, 340.0, 80.0),
+            translated: first_text.to_string(),
+            font_size: 16.0,
+            alignment: TextAlignment::Right,
+            source_line_bboxes: Vec::new(),
+            source_line_structure: SourceLineStructure::Visual,
+        },
+        TranslationOverlay {
+            bbox: BoundingBox::new(40.0, 120.0, 340.0, 160.0),
+            translated: second_text.to_string(),
+            font_size: 16.0,
+            alignment: TextAlignment::Left,
+            source_line_bboxes: Vec::new(),
+            source_line_structure: SourceLineStructure::Visual,
+        },
+    ];
+
+    let output = PdfOverlay::new(OverlayOptions {
+        language: Some("ar".to_string()),
+        ..Default::default()
+    })
+    .apply_overlays(&malformed_pdf, PageIndex::new(0), &overlays)
+    .expect("overlay applies over unclosed marked-content stream");
+
+    let output_doc = PdfDocument::from_bytes(output).expect("overlaid PDF opens");
+    let blocks = pdf_translator_core::pdf::TextExtractor::new(&output_doc)
+        .extract_page_blocks(PageIndex::new(0))
+        .expect("translation spans extract cleanly");
+    let extracted_texts: Vec<&str> = blocks.iter().map(|block| block.text.as_str()).collect();
+    assert_eq!(
+        extracted_texts,
+        vec![first_text, second_text],
+        "unclosed BMC/BDC in source stream suppressed /PDFTranslator ActualText extraction"
+    );
 }

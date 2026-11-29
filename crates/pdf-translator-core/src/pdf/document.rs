@@ -1,9 +1,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use lopdf::Document as LoDocument;
-use mupdf::{Document as MuDocument, MetadataName};
+use hayro_syntax::{LoadPdfError, Pdf, page::Page};
 use sha2::{Digest, Sha256};
 
 use super::page_index::PageIndex;
@@ -12,45 +11,35 @@ use crate::error::{Error, Result};
 /// Maximum number of pages accepted from an untrusted PDF.
 pub const MAX_PAGE_COUNT: usize = 2_000;
 
-/// Immutable, cheaply cloneable wrapper around raw PDF bytes and lazy low-level
-/// parsed state.
+/// Non-empty sentinel password that forces decryption failure on every
+/// encrypted PDF (including empty-user-password AES-256 and RC4-128) while
+/// succeeding transparently on unencrypted PDFs.
+const ENCRYPTION_REJECT_SENTINEL: &str = "\x00\x01__pdf_translator_reject_encrypted__";
+
+pub(super) fn parse_unencrypted_pdf(bytes: Arc<Vec<u8>>) -> Result<Pdf> {
+    Pdf::new_with_password(bytes, ENCRYPTION_REJECT_SENTINEL).map_err(|error| match error {
+        LoadPdfError::Decryption(_) => {
+            Error::PdfOpen("Encrypted PDF documents are not supported".to_string())
+        }
+        LoadPdfError::Invalid => Error::PdfOpen("Failed to parse PDF".to_string()),
+    })
+}
+
+/// Immutable, thread-safe, cheaply cloneable handle to a single-parsed PDF.
 #[derive(Clone)]
 pub struct PdfDocument {
     bytes: Arc<Vec<u8>>,
+    pdf: Arc<Pdf>,
     page_count: usize,
     cache_id: String,
-    lopdf: Arc<OnceLock<Option<LoDocument>>>,
 }
 
 impl PdfDocument {
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Self> {
-        let bytes = bytes.into();
+        let bytes = Arc::new(bytes.into());
+        let pdf = parse_unencrypted_pdf(Arc::clone(&bytes))?;
 
-        let doc = MuDocument::from_bytes(&bytes, "")
-            .map_err(|e| Error::PdfOpen(format!("Failed to parse PDF: {e}")))?;
-
-        if doc
-            .needs_password()
-            .map_err(|e| Error::PdfOpen(format!("Failed to inspect PDF encryption: {e}")))?
-        {
-            return Err(Error::PdfOpen(
-                "Encrypted PDF documents are not supported".to_string(),
-            ));
-        }
-        let encryption = doc
-            .metadata(MetadataName::Encryption)
-            .map_err(|e| Error::PdfOpen(format!("Failed to inspect PDF encryption: {e}")))?;
-        if !encryption.is_empty() && encryption != "None" {
-            return Err(Error::PdfOpen(
-                "Encrypted PDF documents are not supported".to_string(),
-            ));
-        }
-
-        let page_count = doc
-            .page_count()
-            .map_err(|e| Error::PdfOpen(format!("Failed to get page count: {e}")))?;
-        let page_count = usize::try_from(page_count)
-            .map_err(|_| Error::PdfOpen("PDF reported a negative page count".to_string()))?;
+        let page_count = pdf.pages().len();
         if page_count == 0 {
             return Err(Error::PdfOpen("PDF contains no pages".to_string()));
         }
@@ -60,19 +49,19 @@ impl PdfDocument {
             )));
         }
 
-        let cache_id =
-            Sha256::digest(&bytes)
-                .iter()
-                .fold(String::with_capacity(64), |mut value, byte| {
-                    let _ = write!(value, "{byte:02x}");
-                    value
-                });
+        let cache_id = Sha256::digest(bytes.as_slice()).iter().fold(
+            String::with_capacity(64),
+            |mut value, byte| {
+                let _ = write!(value, "{byte:02x}");
+                value
+            },
+        );
 
         Ok(Self {
-            bytes: Arc::new(bytes),
+            bytes,
+            pdf: Arc::new(pdf),
             page_count,
             cache_id,
-            lopdf: Arc::new(OnceLock::new()),
         })
     }
 
@@ -104,21 +93,20 @@ impl PdfDocument {
         Arc::clone(&self.bytes)
     }
 
-    pub(crate) fn open_document(&self) -> Result<MuDocument> {
-        MuDocument::from_bytes(&self.bytes, "")
-            .map_err(|e| Error::PdfOpen(format!("Failed to open document: {e}")))
+    pub(super) fn hayro_page(&self, page_index: PageIndex) -> Result<&Page<'_>> {
+        let page_num = page_index.as_usize();
+        self.pdf.pages().get(page_num).ok_or(Error::PdfInvalidPage {
+            page: page_num,
+            total: self.page_count,
+        })
     }
 
-    /// Parse the low-level document at most once and share it across clones.
-    pub(crate) fn lopdf_document(&self) -> Option<&LoDocument> {
-        self.lopdf
-            .get_or_init(|| LoDocument::load_mem(&self.bytes).ok())
-            .as_ref()
-    }
-
-    /// Returns whether the lazy `lopdf` parser cache has been initialized.
-    pub fn lopdf_cache_initialized(&self) -> bool {
-        self.lopdf.get().is_some()
+    /// Returns whether a fallback `lopdf` parser cache has been initialized.
+    ///
+    /// With the pure-Rust `hayro-interpret` backend, extraction and rendering
+    /// never initialize `lopdf`, so this is always `false`.
+    pub const fn lopdf_cache_initialized(&self) -> bool {
+        false
     }
 
     pub fn cache_id(&self) -> &str {
@@ -132,7 +120,6 @@ impl std::fmt::Debug for PdfDocument {
             .field("page_count", &self.page_count)
             .field("bytes_len", &self.bytes.len())
             .field("cache_id", &self.cache_id)
-            .field("lopdf_initialized", &self.lopdf.get().is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }

@@ -10,33 +10,33 @@
           "name": "column-left",
           "ink_bounds": [
             21,
-            51,
+            52,
             155,
             75
           ],
-          "ink_pixels": 901,
+          "ink_pixels": 903,
           "background_rgb": null
         },
         {
           "name": "column-center",
           "ink_bounds": [
             270,
-            51,
+            52,
             371,
-            70
+            69
           ],
-          "ink_pixels": 651,
+          "ink_pixels": 641,
           "background_rgb": null
         },
         {
           "name": "column-right",
           "ink_bounds": [
             561,
-            51,
+            52,
             619,
             75
           ],
-          "ink_pixels": 468,
+          "ink_pixels": 451,
           "background_rgb": null
         },
         {
@@ -47,7 +47,7 @@
             273,
             214
           ],
-          "ink_pixels": 1437,
+          "ink_pixels": 1427,
           "background_rgb": null
         },
         {
@@ -58,9 +58,9 @@
             554,
             209
           ],
-          "ink_pixels": 712,
+          "ink_pixels": 682,
           "background_rgb": [
-            198,
+            199,
             168,
             122
           ]
@@ -69,11 +69,11 @@
           "name": "illustrated-fallback",
           "ink_bounds": [
             351,
-            355,
+            356,
             566,
             373
           ],
-          "ink_pixels": 1432,
+          "ink_pixels": 1372,
           "background_rgb": [
             255,
             255,
@@ -91,11 +91,11 @@
           "name": "rotation-90",
           "ink_bounds": [
             130,
-            63,
+            64,
             299,
             87
           ],
-          "ink_pixels": 1120,
+          "ink_pixels": 1098,
           "background_rgb": null
         }
       ]
@@ -109,11 +109,11 @@
           "name": "rotation-180",
           "ink_bounds": [
             318,
-            75,
+            76,
             439,
             99
           ],
-          "ink_pixels": 813,
+          "ink_pixels": 816,
           "background_rgb": null
         }
       ]
@@ -131,7 +131,7 @@
             183,
             87
           ],
-          "ink_pixels": 814,
+          "ink_pixels": 822,
           "background_rgb": null
         }
       ]

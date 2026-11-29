@@ -10,11 +10,10 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
-use image::ImageEncoder;
-use mupdf::{Colorspace, Document as MuDocument, Matrix, Rect};
-use pdf_translator_core::{PageIndex, render_page, render_page_webp};
+use pdf_translator_core::{
+    PageIndex, render_page, render_page_webp, render_single_page_png, render_single_page_webp,
+};
 use tracing::Instrument;
-use webp::Encoder as WebpEncoder;
 
 use super::{PageImageQuery, PageViewQuery, prefetch_links};
 use crate::helpers::{OneBasedPage, OptionExt, ResultExt, RouteResult, ZeroBasedPage};
@@ -22,8 +21,6 @@ use crate::state::{AppState, ImageFormatTag, RenderCacheKey, ViewMode};
 use crate::templates::{ViewModeTemplate, ViewerFragmentTemplate};
 
 const IMAGE_VARY: &str = "Accept, DPR, Sec-CH-DPR";
-const MAX_WEBP_DIMENSION: u32 = 16_383;
-const MAX_RENDER_PIXELS: u64 = 32_000_000;
 
 async fn render_viewer_fragment(
     state: &Arc<AppState>,
@@ -138,156 +135,16 @@ fn translated_changed() -> RouteResult<Response> {
         .or_internal_error()
 }
 
-fn validated_raster_size(bounds: Rect, scale: f32) -> Result<(u32, u32), String> {
-    if !scale.is_finite() || scale <= 0.0 {
-        return Err(format!(
-            "Render scale must be finite and positive, got {scale}"
-        ));
-    }
-    let scaled = [
-        bounds.x0 * scale,
-        bounds.y0 * scale,
-        bounds.x1 * scale,
-        bounds.y1 * scale,
-    ];
-    if !scaled.iter().all(|coordinate| coordinate.is_finite()) {
-        return Err("Transformed page bounds are not finite".to_string());
-    }
-
-    // Mirror MuPDF's fz_round_rect (1.22.2) rounding and ±(1 << 24) fixed-point bounds.
-    let left = (scaled[0] + 0.001).floor();
-    let top = (scaled[1] + 0.001).floor();
-    let right = (scaled[2] - 0.001).ceil();
-    let bottom = (scaled[3] - 0.001).ceil();
-    let min = -16_777_216.0_f32;
-    let max = 16_777_216.0_f32;
-    if [left, top, right, bottom]
-        .iter()
-        .any(|&coordinate| coordinate < min || coordinate >= max)
-    {
-        return Err("Transformed page bounds exceed MuPDF's integer coordinate range".to_string());
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    let (left, top, right, bottom) = (left as i64, top as i64, right as i64, bottom as i64);
-    let width = right
-        .checked_sub(left)
-        .ok_or_else(|| "Transformed page width overflowed".to_string())?;
-    let height = bottom
-        .checked_sub(top)
-        .ok_or_else(|| "Transformed page height overflowed".to_string())?;
-    if width <= 0 || height <= 0 {
-        return Err(format!(
-            "Transformed page dimensions must be positive, got {width}x{height}"
-        ));
-    }
-
-    let width = u32::try_from(width).map_err(|_| "Transformed page width is too large")?;
-    let height = u32::try_from(height).map_err(|_| "Transformed page height is too large")?;
-    if width > MAX_WEBP_DIMENSION || height > MAX_WEBP_DIMENSION {
-        return Err(format!(
-            "Raster dimensions {width}x{height} exceed the WebP limit of {MAX_WEBP_DIMENSION}"
-        ));
-    }
-    let pixels = u64::from(width)
-        .checked_mul(u64::from(height))
-        .ok_or_else(|| "Raster pixel count overflowed".to_string())?;
-    if pixels > MAX_RENDER_PIXELS {
-        return Err(format!(
-            "Raster contains {pixels} pixels, exceeding the limit of {MAX_RENDER_PIXELS}"
-        ));
-    }
-    Ok((width, height))
-}
-
-/// Render a single-page translated PDF directly with one MuPDF parse and no
-/// redundant `PdfDocument` SHA-256 hashing.
 fn render_single_page_pdf_bytes(
     pdf_bytes: &[u8],
     format: ImageFormatTag,
     scale: f32,
 ) -> Result<Vec<u8>, String> {
-    let doc = MuDocument::from_bytes(pdf_bytes, "")
-        .map_err(|error| format!("Failed to open translated PDF: {error}"))?;
-    let page = doc
-        .load_page(0)
-        .map_err(|error| format!("Failed to load translated page: {error}"))?;
-    let bounds = page
-        .bounds()
-        .map_err(|error| format!("Failed to get translated page bounds: {error}"))?;
-    let (expected_width, expected_height) = validated_raster_size(bounds, scale)?;
-
-    let matrix = Matrix::new_scale(scale, scale);
-    let pixmap = page
-        .to_pixmap(&matrix, &Colorspace::device_rgb(), 0.0, true)
-        .map_err(|error| format!("Failed to render translated page: {error}"))?;
-    let img_width = pixmap.width();
-    let img_height = pixmap.height();
-    if img_width != expected_width || img_height != expected_height {
-        return Err(format!(
-            "MuPDF returned unexpected raster dimensions {img_width}x{img_height}; expected {expected_width}x{expected_height}"
-        ));
-    }
-
-    let n = usize::from(pixmap.n());
-    if !matches!(n, 1 | 3) {
-        return Err(format!(
-            "Unexpected opaque pixel format with {n} components"
-        ));
-    }
-    let pixel_count = usize::try_from(
-        u64::from(img_width)
-            .checked_mul(u64::from(img_height))
-            .ok_or_else(|| "Raster pixel count overflowed".to_string())?,
-    )
-    .map_err(|_| "Raster pixel count does not fit in memory".to_string())?;
-    let sample_count = pixel_count
-        .checked_mul(n)
-        .ok_or_else(|| "Raster sample count overflowed".to_string())?;
-    let samples = pixmap.samples();
-    if samples.len() != sample_count {
-        return Err(format!(
-            "MuPDF returned {} samples for a {img_width}x{img_height} raster with {n} components",
-            samples.len()
-        ));
-    }
-
-    let rgb_owned;
-    let rgb: &[u8] = if n == 3 {
-        samples
-    } else {
-        let rgb_len = pixel_count
-            .checked_mul(3)
-            .ok_or_else(|| "RGB buffer size overflowed".to_string())?;
-        let mut expanded = Vec::with_capacity(rgb_len);
-        for &sample in samples {
-            expanded.extend_from_slice(&[sample, sample, sample]);
-        }
-        rgb_owned = expanded;
-        &rgb_owned
-    };
-
     match format {
-        ImageFormatTag::Webp => {
-            let encoder = WebpEncoder::from_rgb(rgb, img_width, img_height);
-            let webp_data = encoder
-                .encode_simple(false, 85.0)
-                .map_err(|error| format!("Failed to encode WebP: {error:?}"))?;
-            Ok(webp_data.to_vec())
-        }
-        ImageFormatTag::Png => {
-            let mut png_data = Vec::new();
-            let encoder = image::codecs::png::PngEncoder::new_with_quality(
-                &mut png_data,
-                image::codecs::png::CompressionType::Fast,
-                image::codecs::png::FilterType::Adaptive,
-            );
-            encoder
-                .write_image(rgb, img_width, img_height, image::ExtendedColorType::Rgb8)
-                .map_err(|error| format!("Failed to encode PNG: {error}"))?;
-            Ok(png_data)
-        }
+        ImageFormatTag::Webp => render_single_page_webp(pdf_bytes, scale),
+        ImageFormatTag::Png => render_single_page_png(pdf_bytes, scale),
     }
+    .map_err(|error| error.to_string())
 }
 
 pub async fn get_page_image(

@@ -310,7 +310,7 @@ fn poppler_verifies_linear_scaling_and_deduplicated_fonts_on_combined_pdfs() {
 }
 
 #[test]
-fn poppler_vs_mupdf_differential_raster_and_multilingual_extraction() {
+fn poppler_vs_hayro_differential_raster_and_multilingual_extraction() {
     let dir = tempfile::tempdir().unwrap();
 
     // Create a PDF with a uniform tan background + dark source marks + rotated CropBox.
@@ -384,8 +384,8 @@ fn poppler_vs_mupdf_differential_raster_and_multilingual_extraction() {
     let pdf_str = pdf_path.to_str().unwrap();
 
     // 1. Differential text extraction: TextExtractor vs Poppler pdftotext
-    let mupdf_doc = PdfDocument::from_bytes(overlay_bytes).unwrap();
-    let our_text = TextExtractor::new(&mupdf_doc)
+    let hayro_doc = PdfDocument::from_bytes(overlay_bytes).unwrap();
+    let our_text = TextExtractor::new(&hayro_doc)
         .extract_page_blocks(page0)
         .unwrap()[0]
         .text
@@ -401,8 +401,8 @@ fn poppler_vs_mupdf_differential_raster_and_multilingual_extraction() {
         );
     }
 
-    // 2. Differential raster: MuPDF (scale 2.0 = 144 DPI) vs Poppler pdftoppm (-r 144)
-    let mupdf_img = PageRenderer::with_scale(&mupdf_doc, 2.0)
+    // 2. Differential raster: hayro (scale 2.0 = 144 DPI) vs Poppler pdftoppm (-r 144)
+    let hayro_img = PageRenderer::with_scale(&hayro_doc, 2.0)
         .render_page_rgb(page0)
         .unwrap();
     let ppm_prefix = dir.path().join("poppler-page");
@@ -421,9 +421,9 @@ fn poppler_vs_mupdf_differential_raster_and_multilingual_extraction() {
     let poppler_img = image::open(&poppler_png).unwrap().to_rgb8();
 
     assert_eq!(
-        (mupdf_img.width(), mupdf_img.height()),
+        (hayro_img.width(), hayro_img.height()),
         (poppler_img.width(), poppler_img.height()),
-        "MuPDF and Poppler raster dimensions diverged"
+        "hayro and Poppler raster dimensions diverged"
     );
 
     // Both independent renderers must preserve tan background, erase black
@@ -448,14 +448,14 @@ fn poppler_vs_mupdf_differential_raster_and_multilingual_extraction() {
             })
             .count()
     };
-    let mupdf_blue = count_blue(&mupdf_img);
+    let hayro_blue = count_blue(&hayro_img);
     let poppler_blue = count_blue(&poppler_img);
-    assert!(mupdf_blue > 200 && poppler_blue > 200);
-    assert_eq!(count_black(&mupdf_img), 0);
+    assert!(hayro_blue > 200 && poppler_blue > 200);
+    assert_eq!(count_black(&hayro_img), 0);
     assert_eq!(count_black(&poppler_img), 0);
 
     // Background corner inside cover must match uniform tan (~199, 168, 122) in both renderers.
-    for (name, img) in [("mupdf", &mupdf_img), ("poppler", &poppler_img)] {
+    for (name, img) in [("hayro", &hayro_img), ("poppler", &poppler_img)] {
         let px = img.get_pixel(470, 160).0;
         for (actual, expected) in px.into_iter().zip([199_u8, 168, 122]) {
             assert!(
@@ -688,15 +688,15 @@ fn poppler_verifies_truetype_subsetting_across_scripts_cjk_and_no_subset_flag() 
             );
         }
 
-        let mupdf_doc = PdfDocument::from_bytes(out_bytes).unwrap();
-        let extracted_mupdf = TextExtractor::new(&mupdf_doc)
+        let hayro_doc = PdfDocument::from_bytes(out_bytes).unwrap();
+        let extracted_hayro = TextExtractor::new(&hayro_doc)
             .extract_page_blocks(PageIndex::new(0))
             .unwrap()
             .into_iter()
             .map(|b| b.text)
             .collect::<String>();
         assert_eq!(
-            extracted_mupdf, sample,
+            extracted_hayro, sample,
             "{label}: TextExtractor logical text mismatch"
         );
 
@@ -712,7 +712,7 @@ fn poppler_verifies_truetype_subsetting_across_scripts_cjk_and_no_subset_flag() 
             );
         }
 
-        let mupdf_img = PageRenderer::with_scale(&mupdf_doc, 2.0)
+        let hayro_img = PageRenderer::with_scale(&hayro_doc, 2.0)
             .render_page_rgb(PageIndex::new(0))
             .unwrap();
         let ppm_prefix = dir.path().join(format!("ppm-{label}"));
@@ -730,17 +730,17 @@ fn poppler_verifies_truetype_subsetting_across_scripts_cjk_and_no_subset_flag() 
         let poppler_img = image::open(dir.path().join(format!("ppm-{label}-1.png")))
             .unwrap()
             .to_rgb8();
-        assert_eq!(mupdf_img.dimensions(), poppler_img.dimensions());
-        let m_blue = count_blue(&mupdf_img);
+        assert_eq!(hayro_img.dimensions(), poppler_img.dimensions());
+        let h_blue = count_blue(&hayro_img);
         let p_blue = count_blue(&poppler_img);
         assert!(
-            m_blue > 150 && p_blue > 150,
-            "{label}: insufficient rendered blue ink (mupdf={m_blue}, poppler={p_blue})"
+            h_blue > 150 && p_blue > 150,
+            "{label}: insufficient rendered blue ink (hayro={h_blue}, poppler={p_blue})"
         );
         assert_eq!(
-            count_black(&mupdf_img),
+            count_black(&hayro_img),
             0,
-            "{label}: MuPDF left black source mark"
+            "{label}: hayro left black source mark"
         );
         assert_eq!(
             count_black(&poppler_img),
@@ -818,13 +818,13 @@ fn poppler_verifies_truetype_subsetting_across_scripts_cjk_and_no_subset_flag() 
     }
 
     let cjk_doc = PdfDocument::from_bytes(cjk_pdf_bytes).unwrap();
-    let cjk_mupdf_text = TextExtractor::new(&cjk_doc)
+    let cjk_hayro_text = TextExtractor::new(&cjk_doc)
         .extract_page_blocks(PageIndex::new(0))
         .unwrap()
         .into_iter()
         .map(|b| b.text)
         .collect::<String>();
-    assert_eq!(cjk_mupdf_text, cjk_sample);
+    assert_eq!(cjk_hayro_text, cjk_sample);
 
     let cjk_poppler_text = run_poppler("pdftotext", &[cjk_str, "-"]);
     assert!(!cjk_poppler_text.contains('\u{FFFD}'));
@@ -835,7 +835,7 @@ fn poppler_verifies_truetype_subsetting_across_scripts_cjk_and_no_subset_flag() 
         );
     }
 
-    let cjk_mupdf_img = PageRenderer::with_scale(&cjk_doc, 2.0)
+    let cjk_hayro_img = PageRenderer::with_scale(&cjk_doc, 2.0)
         .render_page_rgb(PageIndex::new(0))
         .unwrap();
     let cjk_ppm = dir.path().join("ppm-cjk");
@@ -853,9 +853,9 @@ fn poppler_verifies_truetype_subsetting_across_scripts_cjk_and_no_subset_flag() 
     let cjk_poppler_img = image::open(dir.path().join("ppm-cjk-1.png"))
         .unwrap()
         .to_rgb8();
-    assert_eq!(cjk_mupdf_img.dimensions(), cjk_poppler_img.dimensions());
-    assert!(count_blue(&cjk_mupdf_img) > 300 && count_blue(&cjk_poppler_img) > 300);
-    assert_eq!(count_black(&cjk_mupdf_img), 0);
+    assert_eq!(cjk_hayro_img.dimensions(), cjk_poppler_img.dimensions());
+    assert!(count_blue(&cjk_hayro_img) > 300 && count_blue(&cjk_poppler_img) > 300);
+    assert_eq!(count_black(&cjk_hayro_img), 0);
     assert_eq!(count_black(&cjk_poppler_img), 0);
 
     // 3. OS/2 fsType & 0x0100 (no-subsetting flag) must skip subsetting and embed the full
@@ -935,11 +935,11 @@ fn poppler_verifies_truetype_subsetting_across_scripts_cjk_and_no_subset_flag() 
         "no-subsetting Thai pdftotext failed: {no_subset_poppler_text:?}"
     );
     let no_subset_doc = PdfDocument::from_bytes(no_subset_pdf).unwrap();
-    let no_subset_mupdf_text = TextExtractor::new(&no_subset_doc)
+    let no_subset_hayro_text = TextExtractor::new(&no_subset_doc)
         .extract_page_blocks(PageIndex::new(0))
         .unwrap()
         .into_iter()
         .map(|b| b.text)
         .collect::<String>();
-    assert_eq!(no_subset_mupdf_text, thai_sample);
+    assert_eq!(no_subset_hayro_text, thai_sample);
 }

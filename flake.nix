@@ -79,27 +79,12 @@
 
             nativeBuildInputs = with pkgs; [
               pkg-config
-              clang
               makeWrapper
             ];
 
             buildInputs = with pkgs; [
               openssl
-              mupdf
-              freetype
-              harfbuzz
-              libjpeg
-              openjpeg
-              jbig2dec
-              gumbo
-              mujs
-              libwebp
-              fontconfig
-              zlib
             ];
-
-            # mupdf-rs needs these
-            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
           };
 
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
@@ -233,32 +218,17 @@
             # Build dependencies
             pkg-config
             openssl
-            clang
-
-            # PDF library (mupdf - same as PyMuPDF uses)
-            mupdf
-            freetype
-            harfbuzz
-            libjpeg
-            openjpeg
-            jbig2dec
-            gumbo
-            mujs
-            libwebp
-            fontconfig
 
             # llama.cpp for local LLM inference
             llama-cpp
 
-            # PDF tools for testing
+            # Poppler differential PDF oracle tools
             poppler-utils
 
             # Utilities
             jq
             curl
           ];
-
-          LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
 
           shellHook = ''
             if [ -t 1 ]; then

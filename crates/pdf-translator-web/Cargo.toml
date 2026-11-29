@@ -32,9 +32,6 @@ uuid = { workspace = true }
 tempfile = { workspace = true }
 reqwest = { workspace = true }
 moka = { workspace = true }
-mupdf = { workspace = true }
-image = { workspace = true }
-webp = { workspace = true }
 axum-extra = { version = "0.10", features = ["multipart"] }
 async-stream = "0.3"
 futures = { workspace = true }

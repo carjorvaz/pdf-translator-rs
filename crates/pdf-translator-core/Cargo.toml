@@ -25,7 +25,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 # PDF processing
-mupdf = { workspace = true }
+hayro = { workspace = true }
+hayro-interpret = { workspace = true }
+hayro-syntax = { workspace = true }
 lopdf = { workspace = true }
 image = { workspace = true }
 webp = { workspace = true, optional = true }

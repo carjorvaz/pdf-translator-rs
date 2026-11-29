@@ -20,10 +20,13 @@ pub use config::{
     target_languages,
 };
 pub use error::{Error, Result};
+#[cfg(feature = "webp")]
+pub use pdf::render_single_page_webp;
 pub use pdf::{
     BoundingBox, LineStructure, OverlayOptions, PageGeometry, PageIndex, PageRenderer,
     PageRotation, PageSize, PdfDocument, PdfOverlay, PlacedLine, PositionedLine,
     SourceLineStructure, TextAlignment, TextBlock, TextExtractor, TranslationOverlay, ValidRect,
+    render_single_page_png,
 };
 pub use telemetry::{
     OTEL_EXPORTER_OTLP_ENDPOINT_ENV, OTEL_SERVICE_NAME_ENV, OTLP_CHANNEL_CAPACITY, OtlpConfig,

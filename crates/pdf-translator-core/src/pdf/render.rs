@@ -1,12 +1,19 @@
+use std::sync::Arc;
 use std::time::Instant;
 
+use hayro::vello_cpu::{
+    Pixels, Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit,
+    color::palette::css::WHITE, peniko::ImageAlphaType,
+};
+use hayro::{RenderCache, RenderSettings, render_into};
+use hayro_interpret::{InterpreterSettings, TransformExt, kurbo::Affine};
+use hayro_syntax::page::Page;
 use image::{ImageEncoder, RgbImage, RgbaImage};
-use mupdf::{Colorspace, Matrix, Rect};
 use tracing::info_span;
 #[cfg(feature = "webp")]
 use webp::Encoder as WebpEncoder;
 
-use super::document::PdfDocument;
+use super::document::{PdfDocument, parse_unencrypted_pdf};
 use super::page_index::PageIndex;
 use crate::error::{Error, Result};
 
@@ -19,6 +26,172 @@ pub struct PageSize {
 pub const DEFAULT_RENDER_SCALE: f32 = 2.0;
 pub const MAX_WEBP_DIMENSION: u32 = 16_383;
 pub const MAX_RENDER_PIXELS: u64 = 32_000_000;
+
+fn validated_page_size(page: &Page<'_>, scale: f32, page_num: usize) -> Result<PageSize> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(Error::PdfRender {
+            page: page_num,
+            reason: format!("Render scale must be finite and positive, got {scale}"),
+        });
+    }
+
+    let (page_width, page_height) = page.render_dimensions();
+    if !page_width.is_finite()
+        || !page_height.is_finite()
+        || page_width <= 0.0
+        || page_height <= 0.0
+    {
+        return Err(Error::PdfRender {
+            page: page_num,
+            reason: format!(
+                "Page dimensions must be finite and positive, got {page_width}x{page_height}"
+            ),
+        });
+    }
+
+    let scaled_width = f64::from(page_width) * f64::from(scale);
+    let scaled_height = f64::from(page_height) * f64::from(scale);
+    if !scaled_width.is_finite() || !scaled_height.is_finite() {
+        return Err(Error::PdfRender {
+            page: page_num,
+            reason: "Transformed page bounds are not finite".to_string(),
+        });
+    }
+
+    let max_dim = f64::from(MAX_WEBP_DIMENSION);
+    let rounded_width = scaled_width.round().max(1.0);
+    let rounded_height = scaled_height.round().max(1.0);
+    if rounded_width > max_dim || rounded_height > max_dim {
+        return Err(Error::PdfRender {
+            page: page_num,
+            reason: format!(
+                "Raster dimensions {rounded_width}x{rounded_height} exceed the WebP limit of {MAX_WEBP_DIMENSION}"
+            ),
+        });
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let width = rounded_width as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let height = rounded_height as u32;
+
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| Error::PdfRender {
+            page: page_num,
+            reason: "Raster pixel count overflowed".to_string(),
+        })?;
+    if pixels > MAX_RENDER_PIXELS {
+        return Err(Error::PdfRender {
+            page: page_num,
+            reason: format!(
+                "Raster contains {pixels} pixels, exceeding the limit of {MAX_RENDER_PIXELS}"
+            ),
+        });
+    }
+
+    Ok(PageSize { width, height })
+}
+
+fn render_hayro_page_rgb(page: &Page<'_>, scale: f32, page_num: usize) -> Result<RgbImage> {
+    let size = validated_page_size(page, scale, page_num)?;
+    render_hayro_page_rgb_sized(page, scale, size, page_num)
+}
+
+pub(super) fn render_hayro_page_rgb_sized(
+    page: &Page<'_>,
+    scale: f32,
+    size: PageSize,
+    page_num: usize,
+) -> Result<RgbImage> {
+    let width_u16 = u16::try_from(size.width).map_err(|_| Error::PdfRender {
+        page: page_num,
+        reason: format!("Raster width {} exceeds u16 range", size.width),
+    })?;
+    let height_u16 = u16::try_from(size.height).map_err(|_| Error::PdfRender {
+        page: page_num,
+        reason: format!("Raster height {} exceeds u16 range", size.height),
+    })?;
+
+    let cache = RenderCache::new();
+    let interpreter_settings = InterpreterSettings::default();
+    let render_settings = RenderSettings::default();
+    let mut ctx = RenderContext::new(width_u16, height_u16);
+    let transform = Affine::scale(f64::from(scale)) * page.initial_transform(true).to_kurbo();
+    render_into(
+        page,
+        &cache,
+        &interpreter_settings,
+        &render_settings,
+        &mut ctx,
+        transform,
+    );
+    ctx.flush();
+
+    let mut pixmap = Pixmap::new(width_u16, height_u16);
+    ctx.render_with(
+        &mut pixmap,
+        &mut Resources::default(),
+        RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..Default::default()
+        },
+    );
+
+    let rgb_pixels = match pixmap.try_take_rgb8(ImageAlphaType::AlphaPremultiplied) {
+        Pixels::Rgb8(rgb) => rgb,
+        Pixels::Rgba8(rgba) => {
+            // Premultiplied pixels over opaque white flatten by adding (255 - a)
+            // to each channel; for opaque pixels (a == 255) this copies RGB verbatim.
+            let mut rgb = Vec::with_capacity((rgba.len() / 4).saturating_mul(3));
+            for px in rgba.chunks_exact(4) {
+                let inv_alpha = 255 - px[3];
+                rgb.push(px[0].saturating_add(inv_alpha));
+                rgb.push(px[1].saturating_add(inv_alpha));
+                rgb.push(px[2].saturating_add(inv_alpha));
+            }
+            rgb
+        }
+    };
+
+    RgbImage::from_raw(size.width, size.height, rgb_pixels).ok_or_else(|| Error::PdfRender {
+        page: page_num,
+        reason: "Failed to create RGB image buffer".to_string(),
+    })
+}
+
+fn encode_rgb_png(img: &RgbImage, page_num: usize) -> Result<Vec<u8>> {
+    let mut png_data = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png_data,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    encoder
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| Error::PdfRender {
+            page: page_num,
+            reason: format!("Failed to encode PNG: {e}"),
+        })?;
+    Ok(png_data)
+}
+
+#[cfg(feature = "webp")]
+fn encode_rgb_webp(img: &RgbImage, page_num: usize) -> Result<Vec<u8>> {
+    let encoder = WebpEncoder::from_rgb(img.as_raw(), img.width(), img.height());
+    let webp_data = encoder
+        .encode_simple(false, 85.0)
+        .map_err(|e| Error::PdfRender {
+            page: page_num,
+            reason: format!("Failed to encode WebP: {e:?}"),
+        })?;
+    Ok(webp_data.to_vec())
+}
 
 pub struct PageRenderer<'a> {
     pub doc: &'a PdfDocument,
@@ -39,115 +212,15 @@ impl<'a> PageRenderer<'a> {
 
     pub fn page_size(&self, page: PageIndex) -> Result<PageSize> {
         let page_index = self.doc.page_index(page.as_usize())?;
-        let page_num = page_index.as_usize();
-        let doc = self.doc.open_document()?;
-        let page = doc
-            .load_page(page_index.into())
-            .map_err(|e| Error::PdfRender {
-                page: page_num,
-                reason: format!("Failed to load page: {e}"),
-            })?;
-
-        let bounds = page.bounds().map_err(|e| Error::PdfRender {
-            page: page_num,
-            reason: format!("Failed to get bounds: {e}"),
-        })?;
-
-        self.validated_page_size(bounds, page_num)
+        let hayro_page = self.doc.hayro_page(page_index)?;
+        validated_page_size(hayro_page, self.scale, page_index.as_usize())
     }
 
     /// Render a page directly to an opaque 3-channel RGB image buffer.
     pub fn render_page_rgb(&self, page: PageIndex) -> Result<RgbImage> {
         let page_index = self.doc.page_index(page.as_usize())?;
-        let page_num = page_index.as_usize();
-        let doc = self.doc.open_document()?;
-        let page = doc
-            .load_page(page_index.into())
-            .map_err(|e| Error::PdfRender {
-                page: page_num,
-                reason: format!("Failed to load page: {e}"),
-            })?;
-
-        let bounds = page.bounds().map_err(|e| Error::PdfRender {
-            page: page_num,
-            reason: format!("Failed to get bounds: {e}"),
-        })?;
-        let expected_size = self.validated_page_size(bounds, page_num)?;
-        let matrix = Matrix::new_scale(self.scale, self.scale);
-
-        // Rendering without an alpha channel composites onto opaque white in
-        // MuPDF and avoids treating its premultiplied RGBA as straight alpha.
-        let pixmap = page
-            .to_pixmap(&matrix, &Colorspace::device_rgb(), 0.0, true)
-            .map_err(|e| Error::PdfRender {
-                page: page_num,
-                reason: format!("Failed to render: {e}"),
-            })?;
-
-        let img_width = pixmap.width();
-        let img_height = pixmap.height();
-        if img_width != expected_size.width || img_height != expected_size.height {
-            return Err(Error::PdfRender {
-                page: page_num,
-                reason: format!(
-                    "MuPDF returned unexpected raster dimensions {img_width}x{img_height}; expected {}x{}",
-                    expected_size.width, expected_size.height
-                ),
-            });
-        }
-
-        let n = usize::from(pixmap.n());
-        if !matches!(n, 1 | 3) {
-            return Err(Error::PdfRender {
-                page: page_num,
-                reason: format!("Unexpected opaque pixel format with {n} components"),
-            });
-        }
-        let pixel_count = usize::try_from(
-            u64::from(img_width)
-                .checked_mul(u64::from(img_height))
-                .ok_or_else(|| Error::PdfRender {
-                    page: page_num,
-                    reason: "Raster pixel count overflowed".to_string(),
-                })?,
-        )
-        .map_err(|_| Error::PdfRender {
-            page: page_num,
-            reason: "Raster pixel count does not fit in memory".to_string(),
-        })?;
-        let sample_count = pixel_count.checked_mul(n).ok_or_else(|| Error::PdfRender {
-            page: page_num,
-            reason: "Raster sample count overflowed".to_string(),
-        })?;
-        let pixels = pixmap.samples();
-        if pixels.len() != sample_count {
-            return Err(Error::PdfRender {
-                page: page_num,
-                reason: format!(
-                    "MuPDF returned {} samples for a {img_width}x{img_height} raster with {n} components",
-                    pixels.len()
-                ),
-            });
-        }
-
-        let rgb_pixels = if n == 3 {
-            pixels.to_vec()
-        } else {
-            let rgb_len = pixel_count.checked_mul(3).ok_or_else(|| Error::PdfRender {
-                page: page_num,
-                reason: "RGB buffer size overflowed".to_string(),
-            })?;
-            let mut expanded = Vec::with_capacity(rgb_len);
-            for &sample in pixels {
-                expanded.extend_from_slice(&[sample, sample, sample]);
-            }
-            expanded
-        };
-
-        RgbImage::from_raw(img_width, img_height, rgb_pixels).ok_or_else(|| Error::PdfRender {
-            page: page_num,
-            reason: "Failed to create RGB image buffer".to_string(),
-        })
+        let hayro_page = self.doc.hayro_page(page_index)?;
+        render_hayro_page_rgb(hayro_page, self.scale, page_index.as_usize())
     }
 
     /// Render a page to an RGBA image buffer (opaque alpha = 255).
@@ -182,23 +255,7 @@ impl<'a> PageRenderer<'a> {
         let started = Instant::now();
 
         let img = self.render_page_rgb(page_index)?;
-        let mut png_data = Vec::new();
-        let encoder = image::codecs::png::PngEncoder::new_with_quality(
-            &mut png_data,
-            image::codecs::png::CompressionType::Fast,
-            image::codecs::png::FilterType::Adaptive,
-        );
-        encoder
-            .write_image(
-                img.as_raw(),
-                img.width(),
-                img.height(),
-                image::ExtendedColorType::Rgb8,
-            )
-            .map_err(|e| Error::PdfRender {
-                page: page_num,
-                reason: format!("Failed to encode PNG: {e}"),
-            })?;
+        let png_data = encode_rgb_png(&img, page_num)?;
 
         span.record("bytes", png_data.len());
         span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
@@ -222,121 +279,42 @@ impl<'a> PageRenderer<'a> {
         let started = Instant::now();
 
         let img = self.render_page_rgb(page_index)?;
-        let encoder = WebpEncoder::from_rgb(img.as_raw(), img.width(), img.height());
-        let webp_data = encoder
-            .encode_simple(false, 85.0)
-            .map_err(|e| Error::PdfRender {
-                page: page_num,
-                reason: format!("Failed to encode WebP: {e:?}"),
-            })?;
-        let output = webp_data.to_vec();
+        let output = encode_rgb_webp(&img, page_num)?;
 
         span.record("bytes", output.len());
         span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
         Ok(output)
     }
-
-    fn validated_page_size(&self, bounds: Rect, page_num: usize) -> Result<PageSize> {
-        if !self.scale.is_finite() || self.scale <= 0.0 {
-            return Err(Error::PdfRender {
-                page: page_num,
-                reason: format!(
-                    "Render scale must be finite and positive, got {}",
-                    self.scale
-                ),
-            });
-        }
-
-        let scaled = [
-            bounds.x0 * self.scale,
-            bounds.y0 * self.scale,
-            bounds.x1 * self.scale,
-            bounds.y1 * self.scale,
-        ];
-        if !scaled.iter().all(|coordinate| coordinate.is_finite()) {
-            return Err(Error::PdfRender {
-                page: page_num,
-                reason: "Transformed page bounds are not finite".to_string(),
-            });
-        }
-
-        // Match MuPDF's fz_round_rect (1.22.2) so reported dimensions equal
-        // the raster: it floors/ceils with a 0.001 epsilon, then intersects
-        // the result with ±(1 << 24), MuPDF's 8.24 fixed-point raster range.
-        let left = (scaled[0] + 0.001).floor();
-        let top = (scaled[1] + 0.001).floor();
-        let right = (scaled[2] - 0.001).ceil();
-        let bottom = (scaled[3] - 0.001).ceil();
-        let min = -16_777_216.0_f32;
-        let max = 16_777_216.0_f32;
-        if [left, top, right, bottom]
-            .iter()
-            .any(|&coordinate| coordinate < min || coordinate >= max)
-        {
-            return Err(Error::PdfRender {
-                page: page_num,
-                reason: "Transformed page bounds exceed MuPDF's integer coordinate range"
-                    .to_string(),
-            });
-        }
-
-        #[allow(clippy::cast_possible_truncation)]
-        let (left, top, right, bottom) = (left as i64, top as i64, right as i64, bottom as i64);
-        let width = right.checked_sub(left).ok_or_else(|| Error::PdfRender {
-            page: page_num,
-            reason: "Transformed page width overflowed".to_string(),
-        })?;
-        let height = bottom.checked_sub(top).ok_or_else(|| Error::PdfRender {
-            page: page_num,
-            reason: "Transformed page height overflowed".to_string(),
-        })?;
-        if width <= 0 || height <= 0 {
-            return Err(Error::PdfRender {
-                page: page_num,
-                reason: format!(
-                    "Transformed page dimensions must be positive, got {width}x{height}"
-                ),
-            });
-        }
-
-        let width = u32::try_from(width).map_err(|_| Error::PdfRender {
-            page: page_num,
-            reason: "Transformed page width is too large".to_string(),
-        })?;
-        let height = u32::try_from(height).map_err(|_| Error::PdfRender {
-            page: page_num,
-            reason: "Transformed page height is too large".to_string(),
-        })?;
-        if width > MAX_WEBP_DIMENSION || height > MAX_WEBP_DIMENSION {
-            return Err(Error::PdfRender {
-                page: page_num,
-                reason: format!(
-                    "Raster dimensions {width}x{height} exceed the WebP limit of {MAX_WEBP_DIMENSION}"
-                ),
-            });
-        }
-
-        let pixels = u64::from(width)
-            .checked_mul(u64::from(height))
-            .ok_or_else(|| Error::PdfRender {
-                page: page_num,
-                reason: "Raster pixel count overflowed".to_string(),
-            })?;
-        if pixels > MAX_RENDER_PIXELS {
-            return Err(Error::PdfRender {
-                page: page_num,
-                reason: format!(
-                    "Raster contains {pixels} pixels, exceeding the limit of {MAX_RENDER_PIXELS}"
-                ),
-            });
-        }
-
-        Ok(PageSize { width, height })
-    }
 }
 
 pub fn render_page_from_bytes(pdf_bytes: &[u8], page: PageIndex, scale: f32) -> Result<Vec<u8>> {
-    let doc = PdfDocument::from_bytes(pdf_bytes.to_vec())?;
-    let renderer = PageRenderer::with_scale(&doc, scale);
-    renderer.render_page_png(page)
+    let pdf = parse_unencrypted_pdf(Arc::new(pdf_bytes.to_vec()))?;
+    let page_num = page.as_usize();
+    let total = pdf.pages().len();
+    let hayro_page = pdf.pages().get(page_num).ok_or(Error::PdfInvalidPage {
+        page: page_num,
+        total,
+    })?;
+    let img = render_hayro_page_rgb(hayro_page, scale, page_num)?;
+    encode_rgb_png(&img, page_num)
+}
+
+/// Render page 0 of a standalone single-page PDF to PNG in one parse without
+/// SHA-256 hashing.
+pub fn render_single_page_png(pdf_bytes: &[u8], scale: f32) -> Result<Vec<u8>> {
+    render_page_from_bytes(pdf_bytes, PageIndex::new(0), scale)
+}
+
+/// Render page 0 of a standalone single-page PDF to lossy WebP (quality 85) in
+/// one parse without SHA-256 hashing.
+#[cfg(feature = "webp")]
+pub fn render_single_page_webp(pdf_bytes: &[u8], scale: f32) -> Result<Vec<u8>> {
+    let pdf = parse_unencrypted_pdf(Arc::new(pdf_bytes.to_vec()))?;
+    let total = pdf.pages().len();
+    let hayro_page = pdf
+        .pages()
+        .first()
+        .ok_or(Error::PdfInvalidPage { page: 0, total })?;
+    let img = render_hayro_page_rgb(hayro_page, scale, 0)?;
+    encode_rgb_webp(&img, 0)
 }

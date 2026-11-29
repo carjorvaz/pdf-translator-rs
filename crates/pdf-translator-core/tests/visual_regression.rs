@@ -203,10 +203,10 @@ fn translation_overlay_visual_regression() {
         let output = PdfDocument::from_bytes(output).expect("overlay PDF should reopen");
         let image = PageRenderer::with_scale(&output, SCALE)
             .render_page(output.page_index(0).expect("overlay page 0 should exist"))
-            .expect("MuPDF should rasterize overlay");
+            .expect("hayro should rasterize overlay");
         let source_image = PageRenderer::with_scale(&source_document, SCALE)
             .render_page(page_index)
-            .expect("MuPDF should rasterize synthetic source");
+            .expect("hayro should rasterize synthetic source");
         assert_source_masking(page_num, page_spec, &source_image, &image);
 
         let regions = page_spec
