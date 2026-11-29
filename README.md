@@ -54,8 +54,8 @@ For batch translation, run the `cli` app (which executes `pdf-translate`):
 ```bash
 nix run github:carjorvaz/pdf-translator-rs#cli -- input.pdf --source fr --target en --output translated.pdf
 
-# Translate specific pages only.
-nix run github:carjorvaz/pdf-translator-rs#cli -- input.pdf --pages 1-10 --source de --target en
+# Translate specific pages only, with bounded page concurrency (default 4, range 1..=16).
+nix run github:carjorvaz/pdf-translator-rs#cli -- input.pdf --pages 1-10 --concurrency 4 --source de --target en
 ```
 
 ### From source
@@ -82,8 +82,10 @@ cargo build --release --bin pdf-translate
   --model gemma2:2b
 ```
 
-Add `--no-cache` when troubleshooting a changed endpoint, model, prompt, or
-translation result so the run cannot reuse previously translated pages.
+Translations are cached in two layers: a Layer-1 per-block translation cache
+(reused across text-color/font tweaks and partial-page retries) and a Layer-2
+rendered-page cache. Add `--no-cache` when troubleshooting a changed endpoint,
+model, prompt, or translation result to bypass both layers.
 
 Ollama only supplies the translation text; PDF script support is handled by
 this project. Arabic output therefore requires a model that reliably returns
@@ -128,6 +130,10 @@ override both environment and file values. Other explicit flags such as
 or its corresponding environment variable is absent, the loaded configuration
 value is preserved. The web binary accepts the same file with `--config PATH`;
 its API flags and environment variables override only translator settings.
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` (and optionally `OTEL_SERVICE_NAME`) to enable
+optional zero-dependency OTLP/HTTP JSON tracing export to `/v1/traces`; when
+unset, OTLP export stays disabled with zero overhead.
 
 ### NixOS Module
 
@@ -207,10 +213,10 @@ opt-in script (not run by `nix flake check`):
 It caches and verifies the 1855 Internet Archive scan before exercising page index
 40 (display page 41) through the focused debug example. The example extracts and
 matches all ten visible French stanza lines, then overlays deterministic English
-counterparts using each source block's geometry. This covers the
-production-like all-covers-first and collision-adjustment path; synthetic visual
-fixtures cover grouped multiline anchoring. The PDF is not committed; pass a
-second argument to choose a cache path. Source:
+counterparts through the production path: grouped 10-line verse anchoring,
+`100 Tz` text-state isolation, bounded ink-aware parchment covers with
+all-covers-first collision adjustment, and TrueType font subsetting. The PDF is
+not committed; pass a second argument to choose a cache path. Source:
 [Internet Archive](https://archive.org/details/fablesdelfontain00lfonrich).
 
 
@@ -251,7 +257,9 @@ production binaries. The pinned
 [Noto CJK OFL](https://github.com/notofonts/noto-cjk/blob/165c01b46ea533872e002e0785ff17e44f6d97d8/LICENSE)
 declares no Reserved Font Names. Fonttools instancing retains the upstream
 `Noto Sans SC` family name and does not further subset the official upstream SC
-subset. The default test suite runs loader, Chinese shaping, raster, and exact extraction:
+subset. The default test suite runs loader, Chinese shaping, raster, and exact
+extraction (run via `./scripts/verify`, or prefix `cargo` with
+`nix develop --command` when host `cargo` is absent):
 
 ```bash
 cargo test -p pdf-translator-core --test integration \
