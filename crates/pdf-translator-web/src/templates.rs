@@ -1,9 +1,11 @@
-//! Askama templates for full pages and HTMX fragments.
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use askama::Template;
 use askama_web::WebTemplate;
 use pdf_translator_core::{LanguageOption, PageIndex, source_languages};
 
+use crate::helpers::SessionId;
+pub use crate::state::AutoTranslateState;
 use crate::state::{JobState, ViewMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +27,10 @@ pub enum PageStatus {
 }
 
 impl PageStatus {
-    pub const fn from_bool(translated: bool) -> Self {
-        if translated {
-            Self::Translated
-        } else {
-            Self::Untranslated
+    pub const fn from_version(version: Option<NonZeroU64>) -> Self {
+        match version {
+            Some(_) => Self::Translated,
+            None => Self::Untranslated,
         }
     }
 
@@ -45,8 +46,8 @@ pub enum DownloadStatus {
 }
 
 impl DownloadStatus {
-    pub const fn from_bool(available: bool) -> Self {
-        if available {
+    pub const fn from_has_translations(has_translations: bool) -> Self {
+        if has_translations {
             Self::Available
         } else {
             Self::Unavailable
@@ -58,35 +59,15 @@ impl DownloadStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AutoTranslateState {
-    Disabled,
-    Enabled,
-}
-
-impl AutoTranslateState {
-    pub const fn from_bool(enabled: bool) -> Self {
-        if enabled {
-            Self::Enabled
-        } else {
-            Self::Disabled
-        }
-    }
-
-    pub const fn is_enabled(self) -> bool {
-        matches!(self, Self::Enabled)
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct PageNav {
-    page: usize,
-    page_count: usize,
+    page: PageIndex,
+    page_count: NonZeroUsize,
     swap: PaginationSwap,
 }
 
 impl PageNav {
-    pub const fn new(page: usize, page_count: usize, swap: PaginationSwap) -> Self {
+    pub const fn new(page: PageIndex, page_count: NonZeroUsize, swap: PaginationSwap) -> Self {
         Self {
             page,
             page_count,
@@ -95,14 +76,15 @@ impl PageNav {
     }
 
     pub const fn prev_page(&self) -> usize {
-        self.page.saturating_sub(1)
+        self.page.as_usize().saturating_sub(1)
     }
 
     pub const fn next_page(&self) -> usize {
-        if self.page + 1 < self.page_count {
-            self.page + 1
+        let current = self.page.as_usize();
+        if current + 1 < self.page_count.get() {
+            current + 1
         } else {
-            self.page
+            current
         }
     }
 
@@ -118,7 +100,7 @@ pub struct IndexTemplate;
 #[derive(Template, WebTemplate)]
 #[template(path = "app.html")]
 pub struct AppTemplate {
-    pub session_id: String,
+    pub session_id: SessionId,
     pub filename: String,
     pub page_count: usize,
     pub page: usize,
@@ -137,34 +119,33 @@ pub struct AppTemplate {
 impl AppTemplate {
     #[allow(clippy::too_many_arguments)]
     pub fn at_page(
-        session_id: String,
+        session_id: SessionId,
         filename: String,
-        page_count: usize,
+        page_count: NonZeroUsize,
         page: PageIndex,
-        is_translated: bool,
-        has_translations: bool,
+        page_status: PageStatus,
+        download: DownloadStatus,
         target_languages: Vec<LanguageOption>,
         current_source: String,
         current_target: String,
         current_color: String,
         view_mode: ViewMode,
-        auto_translate: bool,
+        auto_translate: AutoTranslateState,
     ) -> Self {
-        let page = page.as_usize();
         Self {
             session_id,
             filename,
-            page_count,
-            page,
-            download: DownloadStatus::from_bool(has_translations),
-            page_status: PageStatus::from_bool(is_translated),
+            page_count: page_count.get(),
+            page: page.as_usize(),
+            download,
+            page_status,
             source_languages: source_languages(),
             target_languages,
             current_source,
             current_target,
             current_color,
             view_mode,
-            auto_translate: AutoTranslateState::from_bool(auto_translate),
+            auto_translate,
             nav: PageNav::new(page, page_count, PaginationSwap::Inline),
         }
     }
@@ -181,7 +162,7 @@ impl AppTemplate {
 #[derive(Template, WebTemplate)]
 #[template(path = "partials/viewer_fragment.html")]
 pub struct ViewerFragmentTemplate {
-    pub session_id: String,
+    pub session_id: SessionId,
     pub page: usize,
     pub page_count: usize,
     pub page_status: PageStatus,
@@ -193,23 +174,22 @@ pub struct ViewerFragmentTemplate {
 
 impl ViewerFragmentTemplate {
     pub const fn new(
-        session_id: String,
+        session_id: SessionId,
         page: PageIndex,
-        page_count: usize,
-        is_translated: bool,
-        has_any_translations: bool,
+        page_count: NonZeroUsize,
+        page_status: PageStatus,
+        download: DownloadStatus,
         view_mode: ViewMode,
-        auto_translate: bool,
+        auto_translate: AutoTranslateState,
     ) -> Self {
-        let page = page.as_usize();
         Self {
             session_id,
-            page,
-            page_count,
-            page_status: PageStatus::from_bool(is_translated),
-            download: DownloadStatus::from_bool(has_any_translations),
+            page: page.as_usize(),
+            page_count: page_count.get(),
+            page_status,
+            download,
             view_mode,
-            auto_translate: AutoTranslateState::from_bool(auto_translate),
+            auto_translate,
             nav: PageNav::new(page, page_count, PaginationSwap::OutOfBand),
         }
     }
@@ -226,11 +206,11 @@ impl ViewerFragmentTemplate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranslateOutcome {
     Succeeded {
-        version: u64,
+        version: NonZeroU64,
         from_cache: bool,
     },
     Failed {
-        previous_version: Option<u64>,
+        previous_version: Option<NonZeroU64>,
         error: String,
     },
 }
@@ -238,16 +218,16 @@ pub enum TranslateOutcome {
 #[derive(Template, WebTemplate)]
 #[template(path = "partials/translate_result.html")]
 pub struct TranslateResultTemplate {
-    pub session_id: String,
+    pub session_id: SessionId,
     pub page: usize,
     pub outcome: TranslateOutcome,
 }
 
 impl TranslateResultTemplate {
     pub const fn success(
-        session_id: String,
+        session_id: SessionId,
         page: PageIndex,
-        version: u64,
+        version: NonZeroU64,
         from_cache: bool,
     ) -> Self {
         Self {
@@ -261,9 +241,9 @@ impl TranslateResultTemplate {
     }
 
     pub const fn error(
-        session_id: String,
+        session_id: SessionId,
         page: PageIndex,
-        previous_version: Option<u64>,
+        previous_version: Option<NonZeroU64>,
         error: String,
     ) -> Self {
         Self {
@@ -284,7 +264,7 @@ impl TranslateResultTemplate {
         self.translated_version().is_some()
     }
 
-    pub const fn translated_version(&self) -> Option<u64> {
+    pub const fn translated_version(&self) -> Option<NonZeroU64> {
         match &self.outcome {
             TranslateOutcome::Succeeded { version, .. } => Some(*version),
             TranslateOutcome::Failed {
@@ -293,9 +273,10 @@ impl TranslateResultTemplate {
         }
     }
 
+    // Rendered only inside `{% if self.is_translated() %}` by `translate_result.html`.
     pub const fn version(&self) -> u64 {
         match self.translated_version() {
-            Some(version) => version,
+            Some(version) => version.get(),
             None => 0,
         }
     }
@@ -320,20 +301,23 @@ pub struct SettingsClearedTemplate;
 #[derive(Template, WebTemplate)]
 #[template(path = "partials/auto_translate_toggle.html")]
 pub struct AutoTranslateToggleTemplate {
-    pub session_id: String,
+    pub session_id: SessionId,
     pub auto_translate: AutoTranslateState,
 }
 
-/// Typed presentation states for batch translation progress and SSE events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgressView {
-    /// Initial HTTP 202 response establishing the SSE connection.
-    Connect { total: usize },
-    /// In-flight SSE `progress` update.
-    Running { completed: usize, total: usize },
-    /// Terminal SSE `complete` event on success.
-    Succeeded { completed: usize, total: usize },
-    /// Terminal SSE `complete` event on error or cancellation.
+    Connect {
+        total: usize,
+    },
+    Running {
+        completed: usize,
+        total: usize,
+    },
+    Succeeded {
+        completed: usize,
+        total: usize,
+    },
     Failed {
         completed: usize,
         total: usize,
@@ -377,19 +361,19 @@ impl ProgressView {
 #[derive(Template, WebTemplate)]
 #[template(path = "partials/progress.html")]
 pub struct ProgressTemplate {
-    pub session_id: String,
+    pub session_id: SessionId,
     pub view: ProgressView,
 }
 
 impl ProgressTemplate {
-    pub const fn connect(session_id: String, total: usize) -> Self {
+    pub const fn connect(session_id: SessionId, total: usize) -> Self {
         Self {
             session_id,
             view: ProgressView::Connect { total },
         }
     }
 
-    pub fn from_job_state(session_id: String, state: &JobState) -> Self {
+    pub fn from_job_state(session_id: SessionId, state: &JobState) -> Self {
         Self {
             session_id,
             view: ProgressView::from_job_state(state),
@@ -469,7 +453,7 @@ impl ProgressTemplate {
 #[derive(Template, WebTemplate)]
 #[template(path = "partials/view_mode.html")]
 pub struct ViewModeTemplate {
-    pub session_id: String,
+    pub session_id: SessionId,
     pub page: usize,
     pub page_count: usize,
     pub page_status: PageStatus,
@@ -480,20 +464,19 @@ pub struct ViewModeTemplate {
 
 impl ViewModeTemplate {
     pub const fn new(
-        session_id: String,
+        session_id: SessionId,
         page: PageIndex,
-        page_count: usize,
-        is_translated: bool,
-        auto_translate: bool,
+        page_count: NonZeroUsize,
+        page_status: PageStatus,
+        auto_translate: AutoTranslateState,
         view_mode: ViewMode,
     ) -> Self {
-        let page = page.as_usize();
         Self {
             session_id,
-            page,
-            page_count,
-            page_status: PageStatus::from_bool(is_translated),
-            auto_translate: AutoTranslateState::from_bool(auto_translate),
+            page: page.as_usize(),
+            page_count: page_count.get(),
+            page_status,
+            auto_translate,
             view_mode,
             nav: PageNav::new(page, page_count, PaginationSwap::OutOfBand),
         }

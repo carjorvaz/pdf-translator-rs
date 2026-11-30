@@ -1,12 +1,13 @@
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument, debug, error, info_span, warn};
 
-use super::traits::{Translator, TranslatorInfo};
-use crate::config::{Lang, MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, TranslatorCacheIdentity};
+use super::traits::{TranslateFuture, Translator, TranslatorInfo};
+use crate::config::{
+    ApiKey, Lang, MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, SourceLang, TranslatorCacheIdentity,
+};
 use crate::error::{Error, Result};
 
 pub const DEFAULT_RETRY_COUNT: u32 = 3;
@@ -16,9 +17,71 @@ const MAX_SUCCESS_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_RETRY_AFTER_SECONDS: u64 = 300;
 const DEFAULT_RATE_LIMIT_DELAY_SECONDS: u64 = 5;
+const MAX_URL_BYTES: usize = 2_048;
 
-/// Validated `http`/`https` API base URL with precomputed chat-completions
-/// endpoint and credential-stripped cache identity.
+pub fn validate_http_url(raw: &str, field: &str) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_URL_BYTES {
+        return Err(Error::ConfigInvalid {
+            field: field.to_string(),
+            reason: format!("URL exceeds {MAX_URL_BYTES} bytes"),
+        });
+    }
+    // Reject empty authority up front: `url::Url` backtracks `http:///v1`
+    // into host `v1` and `http://?x` into a path-only URL.
+    let Some((_, authority)) = trimmed.split_once("://") else {
+        return Err(Error::ConfigInvalid {
+            field: field.to_string(),
+            reason: format!("invalid URL: {trimmed}"),
+        });
+    };
+    if authority.is_empty() || authority.starts_with(['/', '?', '#', '\\']) {
+        return Err(Error::ConfigInvalid {
+            field: field.to_string(),
+            reason: "URL has no host".to_string(),
+        });
+    }
+    let base_url = reqwest::Url::parse(trimmed).map_err(|_| Error::ConfigInvalid {
+        field: field.to_string(),
+        reason: format!("invalid URL: {trimmed}"),
+    })?;
+    match base_url.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(Error::ConfigInvalid {
+                field: field.to_string(),
+                reason: format!("unsupported URL scheme '{other}' (expected http or https)"),
+            });
+        }
+    }
+    if base_url.host_str().is_none_or(str::is_empty) {
+        return Err(Error::ConfigInvalid {
+            field: field.to_string(),
+            reason: "URL has no host".to_string(),
+        });
+    }
+    Ok(base_url)
+}
+
+#[derive(Clone, Debug)]
+pub struct PooledHttpClient(Client);
+
+impl PooledHttpClient {
+    pub fn new() -> Result<Self> {
+        OpenAiTranslator::build_http_client().map(Self)
+    }
+
+    #[must_use]
+    pub const fn from_client(client: Client) -> Self {
+        Self(client)
+    }
+
+    #[must_use]
+    pub const fn client(&self) -> &Client {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedApiBase {
     raw: String,
@@ -28,40 +91,7 @@ pub struct ValidatedApiBase {
 
 impl ValidatedApiBase {
     pub fn parse(api_base: &str) -> Result<Self> {
-        let trimmed = api_base.trim();
-        // Reject empty authority up front: `url::Url` backtracks `http:///v1`
-        // into host `v1` and `http://?x` into a path-only URL.
-        let Some((_, authority)) = trimmed.split_once("://") else {
-            return Err(Error::ConfigInvalid {
-                field: "api_base".to_string(),
-                reason: format!("invalid URL: {trimmed}"),
-            });
-        };
-        if authority.is_empty() || authority.starts_with(['/', '?', '#', '\\']) {
-            return Err(Error::ConfigInvalid {
-                field: "api_base".to_string(),
-                reason: "URL has no host".to_string(),
-            });
-        }
-        let base_url = reqwest::Url::parse(trimmed).map_err(|_| Error::ConfigInvalid {
-            field: "api_base".to_string(),
-            reason: format!("invalid URL: {trimmed}"),
-        })?;
-        match base_url.scheme() {
-            "http" | "https" => {}
-            other => {
-                return Err(Error::ConfigInvalid {
-                    field: "api_base".to_string(),
-                    reason: format!("unsupported URL scheme '{other}' (expected http or https)"),
-                });
-            }
-        }
-        if base_url.host_str().is_none_or(str::is_empty) {
-            return Err(Error::ConfigInvalid {
-                field: "api_base".to_string(),
-                reason: "URL has no host".to_string(),
-            });
-        }
+        let base_url = validate_http_url(api_base, "api_base")?;
 
         let mut join_base = base_url.clone();
         if !join_base.path().ends_with('/') {
@@ -105,12 +135,10 @@ impl ValidatedApiBase {
     }
 }
 
-/// OpenAI-compatible HTTP translator supporting llama.cpp, Ollama, DeepSeek,
-/// and OpenAI endpoints.
 pub struct OpenAiTranslator {
     client: Client,
     api_base: ValidatedApiBase,
-    api_key: Option<String>,
+    api_key: Option<ApiKey>,
     model: String,
     retry_count: u32,
     retry_delay_ms: u64,
@@ -148,6 +176,12 @@ struct ResponseMessage {
     content: String,
 }
 
+struct RetryOutcome {
+    result: Result<String>,
+    attempts: u32,
+    last_http_status: Option<u16>,
+}
+
 fn strip_matching_quotes(s: &str) -> &str {
     let s = s.trim();
     let mut chars = s.chars();
@@ -180,7 +214,7 @@ async fn read_error_body(mut response: reqwest::Response) -> String {
 
 fn is_permanent_status(status: reqwest::StatusCode) -> bool {
     let code = status.as_u16();
-    status.is_client_error() && code != 408 && code != 429
+    status.is_redirection() || (status.is_client_error() && code != 408 && code != 429)
 }
 
 fn is_missing_api_key(status: reqwest::StatusCode, body: &str) -> bool {
@@ -228,9 +262,7 @@ fn parse_completion(body: &[u8]) -> Result<String> {
 }
 
 impl OpenAiTranslator {
-    /// Build a default pooled HTTP client configured with a 60-second request
-    /// timeout and redirects disabled so bearer tokens are never forwarded to
-    /// an unexpected host.
+    // Disable redirects so bearer tokens are never forwarded to another host.
     pub fn build_http_client() -> Result<Client> {
         Client::builder()
             .timeout(Duration::from_secs(60))
@@ -249,22 +281,78 @@ impl OpenAiTranslator {
         retry_delay_ms: u64,
     ) -> Result<Self> {
         let base = ValidatedApiBase::parse(api_base)?;
+        let validated_key = ApiKey::try_from_owned(api_key)?;
         let client = Self::build_http_client()?;
-        Ok(Self::with_client(
+        Ok(Self::from_validated(
             client,
             base,
-            api_key,
+            validated_key,
             model,
             retry_count,
             retry_delay_ms,
         ))
     }
 
-    /// Construct a translator reusing a caller-owned pooled `reqwest::Client`.
     pub fn with_client(
         client: Client,
         api_base: ValidatedApiBase,
         api_key: Option<String>,
+        model: String,
+        retry_count: u32,
+        retry_delay_ms: u64,
+    ) -> Self {
+        Self::from_validated(
+            client,
+            api_base,
+            ApiKey::from_optional_sanitized(api_key),
+            model,
+            retry_count,
+            retry_delay_ms,
+        )
+    }
+
+    pub fn try_with_client(
+        client: Client,
+        api_base: &str,
+        api_key: Option<String>,
+        model: String,
+        retry_count: u32,
+        retry_delay_ms: u64,
+    ) -> Result<Self> {
+        let base = ValidatedApiBase::parse(api_base)?;
+        let validated_key = ApiKey::try_from_owned(api_key)?;
+        Ok(Self::from_validated(
+            client,
+            base,
+            validated_key,
+            model,
+            retry_count,
+            retry_delay_ms,
+        ))
+    }
+
+    pub fn try_with_pooled_client(
+        client: &PooledHttpClient,
+        api_base: &str,
+        api_key: Option<String>,
+        model: String,
+        retry_count: u32,
+        retry_delay_ms: u64,
+    ) -> Result<Self> {
+        Self::try_with_client(
+            client.client().clone(),
+            api_base,
+            api_key,
+            model,
+            retry_count,
+            retry_delay_ms,
+        )
+    }
+
+    fn from_validated(
+        client: Client,
+        api_base: ValidatedApiBase,
+        api_key: Option<ApiKey>,
         model: String,
         retry_count: u32,
         retry_delay_ms: u64,
@@ -277,26 +365,6 @@ impl OpenAiTranslator {
             retry_count: retry_count.min(MAX_RETRY_COUNT),
             retry_delay_ms: retry_delay_ms.min(MAX_RETRY_DELAY_MS),
         }
-    }
-
-    /// Validate `api_base` and construct a translator reusing `client`.
-    pub fn try_with_client(
-        client: Client,
-        api_base: &str,
-        api_key: Option<String>,
-        model: String,
-        retry_count: u32,
-        retry_delay_ms: u64,
-    ) -> Result<Self> {
-        let base = ValidatedApiBase::parse(api_base)?;
-        Ok(Self::with_client(
-            client,
-            base,
-            api_key,
-            model,
-            retry_count,
-            retry_delay_ms,
-        ))
     }
 
     pub fn with_defaults(api_base: &str, api_key: Option<String>, model: String) -> Result<Self> {
@@ -366,10 +434,9 @@ impl OpenAiTranslator {
     }
 
     pub fn create_prompt(text: &str, source: &Lang, target: &Lang) -> String {
-        let source_hint = if source.as_str() == "auto" {
-            String::new()
-        } else {
-            format!(" from {}", language_name(source))
+        let source_hint = match SourceLang::from_lang(source) {
+            SourceLang::Auto => String::new(),
+            SourceLang::Explicit(lang) => format!(" from {}", language_name(&lang)),
         };
         let structure_hint = if text.contains('\n') {
             " Preserve every existing newline: output the same number of lines in the same positions."
@@ -385,7 +452,7 @@ impl OpenAiTranslator {
         )
     }
 
-    async fn request_with_retry(&self, text: &str, source: &Lang, target: &Lang) -> Result<String> {
+    async fn request_with_retry(&self, text: &str, source: &Lang, target: &Lang) -> RetryOutcome {
         let url = self.api_base.chat_completions_url().clone();
         let prompt = Self::create_prompt(text, source, target);
         let request = ChatRequest {
@@ -399,86 +466,143 @@ impl OpenAiTranslator {
         };
         let total_attempts = self.retry_count.saturating_add(1);
         let mut last_error: Option<Error> = None;
+        let mut last_http_status: Option<u16> = None;
+        let mut attempts_made = 0_u32;
 
         for attempt in 0..total_attempts {
-            debug!(
-                "Translation request attempt {}/{} to {}",
-                attempt + 1,
-                total_attempts,
-                url
+            attempts_made = attempt + 1;
+            let attempt_span = info_span!(
+                "llm_http_attempt",
+                attempt = attempts_made,
+                max_attempts = total_attempts,
+                http_status = tracing::field::Empty,
+                duration_ms = tracing::field::Empty,
+                error = tracing::field::Empty,
+                "otel.kind" = "client",
             );
 
-            let mut req = self.client.post(url.clone()).json(&request);
-            if let Some(key) = &self.api_key {
-                req = req.header("Authorization", format!("Bearer {key}"));
-            }
+            let outcome = async {
+                let attempt_started = Instant::now();
+                debug!(
+                    "Translation request attempt {}/{} to {}",
+                    attempts_made, total_attempts, url
+                );
 
-            match req.send().await {
-                Ok(response) => {
-                    let status = response.status();
-                    if status.is_success() {
-                        match Self::read_body_limited(response, MAX_SUCCESS_BODY_BYTES).await {
-                            Ok(body) => match parse_completion(&body) {
-                                Ok(translated) => return Ok(translated),
-                                Err(error) => last_error = Some(error),
-                            },
-                            Err(error) => last_error = Some(error),
-                        }
-                    } else if is_permanent_status(status) {
-                        let body = read_error_body(response).await;
-                        let detail = Self::http_error_detail(&body);
-                        if is_missing_api_key(status, &body) {
-                            error!(
-                                "Translation API rejected the request (missing or invalid API key){detail}"
+                let mut req = self.client.post(url.clone()).json(&request);
+                if let Some(key) = &self.api_key {
+                    req = req.header("Authorization", format!("Bearer {}", key.as_str()));
+                }
+                if let Some(traceparent) = crate::telemetry::current_traceparent() {
+                    req = req.header("traceparent", traceparent);
+                }
+
+                let step_result = match req.send().await {
+                    Ok(response) => {
+                        let status = response.status();
+                        let code = status.as_u16();
+                        tracing::Span::current().record("http_status", u64::from(code));
+                        if status.is_success() {
+                            match Self::read_body_limited(response, MAX_SUCCESS_BODY_BYTES).await {
+                                Ok(body) => match parse_completion(&body) {
+                                    Ok(translated) => AttemptOutcome::Done(Ok(translated), Some(code)),
+                                    Err(err) => {
+                                        tracing::Span::current().record("error", tracing::field::display(&err));
+                                        AttemptOutcome::Retry(err, Some(code), None)
+                                    }
+                                },
+                                Err(err) => {
+                                    tracing::Span::current().record("error", tracing::field::display(&err));
+                                    AttemptOutcome::Retry(err, Some(code), None)
+                                }
+                            }
+                        } else if is_permanent_status(status) {
+                            let body = read_error_body(response).await;
+                            let detail = Self::http_error_detail(&body);
+                            let err = if is_missing_api_key(status, &body) {
+                                error!(
+                                    "Translation API rejected the request (missing or invalid API key){detail}"
+                                );
+                                Error::TranslationMissingApiKey
+                            } else {
+                                error!("Translation API returned permanent HTTP {status}{detail}");
+                                Error::TranslationRequest(format!(
+                                    "upstream returned HTTP {status}{detail}"
+                                ))
+                            };
+                            tracing::Span::current().record("error", tracing::field::display(&err));
+                            AttemptOutcome::Done(Err(err), Some(code))
+                        } else if code == 429 {
+                            let retry_after = response
+                                .headers()
+                                .get("retry-after")
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(|value| value.parse::<u64>().ok())
+                                .map(|seconds| seconds.min(MAX_RETRY_AFTER_SECONDS));
+                            let body = read_error_body(response).await;
+                            let detail = Self::http_error_detail(&body);
+                            warn!("Translation API rate limited the request{detail}");
+                            let err = Error::TranslationRateLimited { retry_after };
+                            tracing::Span::current().record("error", tracing::field::display(&err));
+                            let delay = Duration::from_secs(
+                                retry_after
+                                    .unwrap_or(DEFAULT_RATE_LIMIT_DELAY_SECONDS)
+                                    .min(MAX_RETRY_AFTER_SECONDS),
                             );
-                            return Err(Error::TranslationMissingApiKey);
+                            AttemptOutcome::Retry(err, Some(code), Some(delay))
+                        } else {
+                            let body = read_error_body(response).await;
+                            let detail = Self::http_error_detail(&body);
+                            warn!("Translation API returned HTTP {status}{detail}");
+                            let err = Error::TranslationRequest(format!(
+                                "upstream returned HTTP {status}{detail}"
+                            ));
+                            tracing::Span::current().record("error", tracing::field::display(&err));
+                            AttemptOutcome::Retry(err, Some(code), None)
                         }
-                        error!("Translation API returned permanent HTTP {status}{detail}");
-                        return Err(Error::TranslationRequest(format!(
-                            "upstream returned HTTP {status}{detail}"
-                        )));
-                    } else if status.as_u16() == 429 {
-                        let retry_after = response
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|value| value.to_str().ok())
-                            .and_then(|value| value.parse::<u64>().ok())
-                            .map(|seconds| seconds.min(MAX_RETRY_AFTER_SECONDS));
-                        let body = read_error_body(response).await;
-                        let detail = Self::http_error_detail(&body);
-                        warn!("Translation API rate limited the request{detail}");
-                        last_error = Some(Error::TranslationRateLimited { retry_after });
+                    }
+                    Err(err) => {
+                        warn!("Translation request failed: {err}");
+                        let mapped = if err.is_timeout() {
+                            Error::TranslationTimeout
+                        } else {
+                            Error::TranslationRequest(
+                                "translation API request could not be completed".to_string(),
+                            )
+                        };
+                        tracing::Span::current().record("error", tracing::field::display(&mapped));
+                        AttemptOutcome::Retry(mapped, None, None)
+                    }
+                };
 
-                        if attempt + 1 < total_attempts {
-                            let delay = retry_after
-                                .unwrap_or(DEFAULT_RATE_LIMIT_DELAY_SECONDS)
-                                .min(MAX_RETRY_AFTER_SECONDS);
-                            tokio::time::sleep(Duration::from_secs(delay)).await;
-                        }
-                        continue;
-                    } else {
-                        let body = read_error_body(response).await;
-                        let detail = Self::http_error_detail(&body);
-                        warn!("Translation API returned HTTP {status}{detail}");
-                        last_error = Some(Error::TranslationRequest(format!(
-                            "upstream returned HTTP {status}{detail}"
-                        )));
+                tracing::Span::current()
+                    .record("duration_ms", attempt_started.elapsed().as_secs_f64() * 1_000.0);
+                step_result
+            }
+            .instrument(attempt_span)
+            .await;
+
+            match outcome {
+                AttemptOutcome::Done(result, status) => {
+                    if status.is_some() {
+                        last_http_status = status;
+                    }
+                    return RetryOutcome {
+                        result,
+                        attempts: attempts_made,
+                        last_http_status,
+                    };
+                }
+                AttemptOutcome::Retry(err, status, override_delay) => {
+                    if status.is_some() {
+                        last_http_status = status;
+                    }
+                    last_error = Some(err);
+                    if attempt + 1 < total_attempts {
+                        let delay = override_delay
+                            .unwrap_or_else(|| Duration::from_millis(self.retry_delay_ms));
+                        tokio::time::sleep(delay).await;
                     }
                 }
-                Err(error) => {
-                    warn!("Translation request failed: {error}");
-                    last_error = Some(if error.is_timeout() {
-                        Error::TranslationTimeout
-                    } else {
-                        Error::TranslationRequest(
-                            "translation API request could not be completed".to_string(),
-                        )
-                    });
-                }
-            }
-
-            if attempt + 1 < total_attempts {
-                tokio::time::sleep(Duration::from_millis(self.retry_delay_ms)).await;
             }
         }
 
@@ -486,18 +610,27 @@ impl OpenAiTranslator {
         let final_error = last_error.unwrap_or_else(|| {
             Error::TranslationRequest("translation API request failed".to_string())
         });
-        if self.retry_count > 0 {
+        let result = if self.retry_count > 0 {
             Err(Error::TranslationMaxRetriesExceeded {
                 attempts: total_attempts,
                 last_error: final_error.to_string(),
             })
         } else {
             Err(final_error)
+        };
+        RetryOutcome {
+            result,
+            attempts: attempts_made,
+            last_http_status,
         }
     }
 }
 
-#[async_trait]
+enum AttemptOutcome {
+    Done(Result<String>, Option<u16>),
+    Retry(Error, Option<u16>, Option<Duration>),
+}
+
 impl Translator for OpenAiTranslator {
     fn info(&self) -> TranslatorInfo {
         TranslatorInfo {
@@ -513,32 +646,66 @@ impl Translator for OpenAiTranslator {
         )
     }
 
-    async fn translate(&self, text: &str, source: &Lang, target: &Lang) -> Result<String> {
-        let span = info_span!(
-            "llm_translate",
-            model = %self.model,
-            source = %source,
-            target = %target,
-            input_bytes = text.len(),
-            output_bytes = tracing::field::Empty,
-            duration_ms = tracing::field::Empty,
-        );
-        async {
-            let started = Instant::now();
-            if text.trim().is_empty() {
-                return Ok(text.to_string());
+    fn translate<'a>(
+        &'a self,
+        text: &'a str,
+        source: &'a Lang,
+        target: &'a Lang,
+    ) -> TranslateFuture<'a> {
+        Box::pin(async move {
+            let span = info_span!(
+                "llm_translate",
+                model = %self.model,
+                source = %source,
+                target = %target,
+                input_bytes = text.len(),
+                output_bytes = tracing::field::Empty,
+                attempts = tracing::field::Empty,
+                http_status = tracing::field::Empty,
+                duration_ms = tracing::field::Empty,
+                error = tracing::field::Empty,
+            );
+            async {
+                let started = Instant::now();
+                if text.trim().is_empty() {
+                    let current = tracing::Span::current();
+                    current.record("output_bytes", text.len());
+                    current.record("attempts", 0u64);
+                    current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                    return Ok(text.to_string());
+                }
+                let source_lang = SourceLang::from_lang(source);
+                if let SourceLang::Explicit(explicit) = &source_lang
+                    && explicit.as_str() == target.as_str()
+                {
+                    let current = tracing::Span::current();
+                    current.record("output_bytes", text.len());
+                    current.record("attempts", 0u64);
+                    current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                    return Ok(text.to_string());
+                }
+
+                let outcome = self.request_with_retry(text, source, target).await;
+                let current = tracing::Span::current();
+                current.record("attempts", u64::from(outcome.attempts));
+                if let Some(status) = outcome.last_http_status {
+                    current.record("http_status", u64::from(status));
+                }
+                current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                match outcome.result {
+                    Ok(translated) => {
+                        current.record("output_bytes", translated.len());
+                        Ok(translated)
+                    }
+                    Err(err) => {
+                        current.record("error", tracing::field::display(&err));
+                        Err(err)
+                    }
+                }
             }
-            if source.as_str() == target.as_str() && source.as_str() != "auto" {
-                return Ok(text.to_string());
-            }
-            let translated = self.request_with_retry(text, source, target).await?;
-            let current = tracing::Span::current();
-            current.record("output_bytes", translated.len());
-            current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
-            Ok(translated)
-        }
-        .instrument(span)
-        .await
+            .instrument(span)
+            .await
+        })
     }
 }
 

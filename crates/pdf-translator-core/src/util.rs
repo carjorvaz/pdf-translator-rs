@@ -25,21 +25,14 @@ pub fn clear_translation_cache() -> Result<usize, String> {
         return Ok(0);
     }
 
-    let cache = crate::cache::DiskCache::new(&cache_path)
-        .map_err(|error| format!("Failed to open cache: {error}"))?;
-    let mut count = cache.len();
-    cache
-        .clear()
+    let mut count = crate::cache::clear_directory_standalone(&cache_path)
         .map_err(|error| format!("Failed to clear cache: {error}"))?;
 
     let block_cache_path = cache_path.join("blocks");
     if block_cache_path.exists() {
-        let block_cache = crate::cache::BlockDiskCache::new(&block_cache_path)
-            .map_err(|error| format!("Failed to open block cache: {error}"))?;
-        count = count.saturating_add(block_cache.len());
-        block_cache
-            .clear()
+        let block_count = crate::cache::clear_directory_standalone(&block_cache_path)
             .map_err(|error| format!("Failed to clear block cache: {error}"))?;
+        count = count.saturating_add(block_count);
     }
 
     Ok(count)

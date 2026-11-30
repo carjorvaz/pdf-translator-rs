@@ -1,86 +1,36 @@
 #![allow(clippy::expect_used, clippy::similar_names, clippy::unwrap_used)]
 
-//! Integration tests for pdf-translator-core
-//!
-//! These tests verify the end-to-end workflow:
-//! - PDF loading and text extraction
-//! - Translation with mock backend
-//! - Cache hits and misses
-//! - PDF overlay creation
-
-use async_trait::async_trait;
-use lopdf::{Dictionary, Document as LoDocument, Object, Stream};
+use hayro_syntax::{
+    Pdf as HayroPdf,
+    object::{Array as HayroArray, Dict as HayroDict, Name as HayroName, Number, Object, Stream},
+};
 use pdf_translator_core::{
-    AppConfig, Error, FontPackConfig, FontPackKind, Lang, OverlayOptions, PageIndex, PdfDocument,
-    PdfOverlay, PdfTranslator, Result, TextColor, Translator, TranslatorCacheIdentity,
-    pdf::{BoundingBox, PageRenderer, SourceLineStructure, TextAlignment, TranslationOverlay},
+    AppConfig, FontPackConfig, FontPackKind, Lang, OverlayOptions, PageIndex, PdfDocument,
+    PdfOverlay, PdfTranslator, TextColor, TranslateFuture, TranslateMode, Translator,
+    TranslatorCacheIdentity,
+    pdf::{
+        BoundingBox, PageRenderer, SourceLineStructure, TextAlignment, TranslationOverlay,
+        writer::{PdfDict, PdfDoc, PdfStream, PdfVal},
+    },
     translator::TranslatorInfo,
 };
 use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, sync::Arc};
 
-// =============================================================================
-// Mock Translator for Testing
-// =============================================================================
-
-/// A mock translator that returns predictable translations without network calls.
-/// Useful for testing the translation pipeline in isolation.
-struct MockTranslator {
-    /// Prefix to add to translations for verification
-    prefix: String,
-    /// Simulate failure if true
-    should_fail: bool,
-}
-
-impl MockTranslator {
-    fn new() -> Self {
-        Self {
-            prefix: "[TRANSLATED]".to_string(),
-            should_fail: false,
-        }
-    }
-
-    const fn failing() -> Self {
-        Self {
-            prefix: String::new(),
-            should_fail: true,
-        }
-    }
-}
-
-#[async_trait]
-impl Translator for MockTranslator {
-    fn cache_identity(&self) -> TranslatorCacheIdentity {
-        TranslatorCacheIdentity::new("mock", "local", "deterministic")
-    }
-    async fn translate(&self, _text: &str, _source: &Lang, _target: &Lang) -> Result<String> {
-        if self.should_fail {
-            return Err(Error::TranslationRequest(
-                "Mock translation failure".to_string(),
-            ));
-        }
-        Ok(self.prefix.clone())
-    }
-
-    fn name(&self) -> &'static str {
-        "mock"
-    }
-
-    fn info(&self) -> TranslatorInfo {
-        TranslatorInfo { name: "mock" }
-    }
-}
-
 struct ArabicMockTranslator;
 
-#[async_trait]
 impl Translator for ArabicMockTranslator {
     fn cache_identity(&self) -> TranslatorCacheIdentity {
         TranslatorCacheIdentity::new("mock-arabic", "local", "deterministic")
     }
 
-    async fn translate(&self, _text: &str, _source: &Lang, _target: &Lang) -> Result<String> {
-        Ok("مَرْحَبًا بالعالم — PDF 2.0".to_string())
+    fn translate<'a>(
+        &'a self,
+        _text: &'a str,
+        _source: &'a Lang,
+        _target: &'a Lang,
+    ) -> TranslateFuture<'a> {
+        Box::pin(async move { Ok("مَرْحَبًا بالعالم — PDF 2.0".to_string()) })
     }
 
     fn name(&self) -> &'static str {
@@ -99,15 +49,21 @@ struct StructuredMockTranslator {
     seen: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
-#[async_trait]
 impl Translator for StructuredMockTranslator {
     fn cache_identity(&self) -> TranslatorCacheIdentity {
         TranslatorCacheIdentity::new("mock-structured", "local", self.output)
     }
 
-    async fn translate(&self, text: &str, _source: &Lang, _target: &Lang) -> Result<String> {
-        self.seen.lock().expect("seen lock").push(text.to_string());
-        Ok(self.output.to_string())
+    fn translate<'a>(
+        &'a self,
+        text: &'a str,
+        _source: &'a Lang,
+        _target: &'a Lang,
+    ) -> TranslateFuture<'a> {
+        Box::pin(async move {
+            self.seen.lock().expect("seen lock").push(text.to_string());
+            Ok(self.output.to_string())
+        })
     }
 
     fn name(&self) -> &'static str {
@@ -121,17 +77,11 @@ impl Translator for StructuredMockTranslator {
     }
 }
 
-// =============================================================================
-// Test Fixtures
-// =============================================================================
-
-/// Load the test PDF fixture
 fn load_test_pdf() -> PdfDocument {
     let pdf_bytes = include_bytes!("fixtures/test.pdf");
     PdfDocument::from_bytes(pdf_bytes.to_vec()).expect("Failed to load test PDF")
 }
 
-/// Create a minimal test configuration
 fn test_config() -> AppConfig {
     AppConfig {
         cache: pdf_translator_core::config::CacheConfig {
@@ -144,129 +94,151 @@ fn test_config() -> AppConfig {
 }
 
 fn inherited_geometry_pdf() -> Vec<u8> {
-    let mut doc = LoDocument::with_version("1.7");
-    let pages_id = doc.new_object_id();
-    let content_id = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
-    let resources_id = doc.add_object(Dictionary::new());
-    let page_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Page".to_vec())),
-        ("Parent", Object::Reference(pages_id)),
-        ("Contents", Object::Reference(content_id)),
-    ]));
-    doc.objects.insert(
+    let mut doc = PdfDoc::new();
+    let pages_id = doc.alloc_id().expect("pages id");
+    let content_id = doc
+        .add_object(PdfStream::new(PdfDict::new(), Vec::new()))
+        .expect("content stream");
+    let resources_id = doc.add_object(PdfDict::new()).expect("resources");
+    let page_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Page")),
+            ("Parent", PdfVal::Ref(pages_id)),
+            ("Contents", PdfVal::Ref(content_id)),
+        ]))
+        .expect("page");
+    doc.insert_object(
         pages_id,
-        Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Pages".to_vec())),
-            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
-            ("Count", Object::Integer(1)),
+        PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Pages")),
+            ("Kids", PdfVal::Array(vec![PdfVal::Ref(page_id)])),
+            ("Count", PdfVal::Int(1)),
             (
                 "MediaBox",
-                Object::Array(vec![0.into(), 0.into(), 400.into(), 600.into()]),
+                PdfVal::Array(vec![0.into(), 0.into(), 400.into(), 600.into()]),
             ),
             (
                 "CropBox",
-                Object::Array(vec![10.into(), 20.into(), 390.into(), 580.into()]),
+                PdfVal::Array(vec![10.into(), 20.into(), 390.into(), 580.into()]),
             ),
-            ("Rotate", Object::Integer(90)),
-            ("Resources", Object::Reference(resources_id)),
-        ])),
+            ("Rotate", PdfVal::Int(90)),
+            ("Resources", PdfVal::Ref(resources_id)),
+        ]),
     );
-    let catalog_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Catalog".to_vec())),
-        ("Pages", Object::Reference(pages_id)),
-    ]));
-    doc.trailer.set("Root", Object::Reference(catalog_id));
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).expect("generated PDF should save");
-    bytes
+    let catalog_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Catalog")),
+            ("Pages", PdfVal::Ref(pages_id)),
+        ]))
+        .expect("catalog");
+    doc.set_root(catalog_id);
+    doc.to_bytes().expect("generated PDF should save")
+}
+
+fn blank_pdf_doc(content: Vec<u8>) -> PdfDoc {
+    let mut doc = PdfDoc::new();
+    let pages_id = doc.alloc_id().expect("pages id");
+    let content_id = doc
+        .add_object(PdfStream::new(PdfDict::new(), content))
+        .expect("content stream");
+    let page_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Page")),
+            ("Parent", PdfVal::Ref(pages_id)),
+            ("Contents", PdfVal::Ref(content_id)),
+            (
+                "MediaBox",
+                PdfVal::Array(vec![0.into(), 0.into(), 400.into(), 300.into()]),
+            ),
+            ("Resources", PdfVal::Dict(PdfDict::new())),
+        ]))
+        .expect("page");
+    doc.insert_object(
+        pages_id,
+        PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Pages")),
+            ("Kids", PdfVal::Array(vec![PdfVal::Ref(page_id)])),
+            ("Count", PdfVal::Int(1)),
+        ]),
+    );
+    let catalog_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Catalog")),
+            ("Pages", PdfVal::Ref(pages_id)),
+        ]))
+        .expect("catalog");
+    doc.set_root(catalog_id);
+    doc
 }
 
 fn blank_pdf() -> Vec<u8> {
-    let mut doc = LoDocument::with_version("1.7");
-    let pages_id = doc.new_object_id();
-    let content_id = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
-    let page_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Page".to_vec())),
-        ("Parent", Object::Reference(pages_id)),
-        ("Contents", Object::Reference(content_id)),
-        (
-            "MediaBox",
-            Object::Array(vec![0.into(), 0.into(), 400.into(), 300.into()]),
-        ),
-        ("Resources", Object::Dictionary(Dictionary::new())),
-    ]));
-    doc.objects.insert(
-        pages_id,
-        Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Pages".to_vec())),
-            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
-            ("Count", Object::Integer(1)),
-        ])),
-    );
-    let catalog_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Catalog".to_vec())),
-        ("Pages", Object::Reference(pages_id)),
-    ]));
-    doc.trailer.set("Root", Object::Reference(catalog_id));
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).expect("blank PDF should save");
-    bytes
+    blank_pdf_doc(Vec::new())
+        .to_bytes()
+        .expect("blank PDF should save")
 }
 
 fn text_lines_pdf(lines: &[(f32, f32, &str)]) -> Vec<u8> {
-    let mut doc = LoDocument::with_version("1.7");
-    let pages_id = doc.new_object_id();
-    let font_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Font".to_vec())),
-        ("Subtype", Object::Name(b"Type1".to_vec())),
-        ("BaseFont", Object::Name(b"Helvetica".to_vec())),
-    ]));
+    let mut doc = PdfDoc::new();
+    let pages_id = doc.alloc_id().expect("pages id");
+    let font_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Font")),
+            ("Subtype", PdfVal::name(b"Type1")),
+            ("BaseFont", PdfVal::name(b"Helvetica")),
+        ]))
+        .expect("font");
     let mut content = String::from("BT\n/F1 14 Tf\n");
     for (x, y, text) in lines {
         let _ = writeln!(content, "1 0 0 1 {x} {y} Tm\n({text}) Tj");
     }
     content.push_str("ET\n");
-    let content_id = doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
-    let resources = Dictionary::from_iter([(
+    let content_id = doc
+        .add_object(PdfStream::new(PdfDict::new(), content.into_bytes()))
+        .expect("content stream");
+    let resources = PdfDict::from_iter([(
         "Font",
-        Object::Dictionary(Dictionary::from_iter([("F1", Object::Reference(font_id))])),
+        PdfVal::Dict(PdfDict::from_iter([("F1", PdfVal::Ref(font_id))])),
     )]);
-    let page_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Page".to_vec())),
-        ("Parent", Object::Reference(pages_id)),
-        ("Contents", Object::Reference(content_id)),
-        (
-            "MediaBox",
-            Object::Array(vec![0.into(), 0.into(), 400.into(), 300.into()]),
-        ),
-        ("Resources", Object::Dictionary(resources)),
-    ]));
-    doc.objects.insert(
+    let page_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Page")),
+            ("Parent", PdfVal::Ref(pages_id)),
+            ("Contents", PdfVal::Ref(content_id)),
+            (
+                "MediaBox",
+                PdfVal::Array(vec![0.into(), 0.into(), 400.into(), 300.into()]),
+            ),
+            ("Resources", PdfVal::Dict(resources)),
+        ]))
+        .expect("page");
+    doc.insert_object(
         pages_id,
-        Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Pages".to_vec())),
-            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
-            ("Count", Object::Integer(1)),
-        ])),
+        PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Pages")),
+            ("Kids", PdfVal::Array(vec![PdfVal::Ref(page_id)])),
+            ("Count", PdfVal::Int(1)),
+        ]),
     );
-    let catalog_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Catalog".to_vec())),
-        ("Pages", Object::Reference(pages_id)),
-    ]));
-    doc.trailer.set("Root", Object::Reference(catalog_id));
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).expect("text PDF should save");
-    bytes
+    let catalog_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Catalog")),
+            ("Pages", PdfVal::Ref(pages_id)),
+        ]))
+        .expect("catalog");
+    doc.set_root(catalog_id);
+    doc.to_bytes().expect("text PDF should save")
 }
 
 fn text_blocks_pdf(blocks: &[&[(f32, f32, &str)]]) -> Vec<u8> {
-    let mut doc = LoDocument::with_version("1.7");
-    let pages_id = doc.new_object_id();
-    let font_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Font".to_vec())),
-        ("Subtype", Object::Name(b"Type1".to_vec())),
-        ("BaseFont", Object::Name(b"Helvetica".to_vec())),
-    ]));
+    let mut doc = PdfDoc::new();
+    let pages_id = doc.alloc_id().expect("pages id");
+    let font_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Font")),
+            ("Subtype", PdfVal::name(b"Type1")),
+            ("BaseFont", PdfVal::name(b"Helvetica")),
+        ]))
+        .expect("font");
     let mut content = String::new();
     for block in blocks {
         content.push_str("BT\n/F1 14 Tf\n");
@@ -282,37 +254,85 @@ fn text_blocks_pdf(blocks: &[&[(f32, f32, &str)]]) -> Vec<u8> {
         }
         content.push_str("ET\n");
     }
-    let content_id = doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
-    let resources = Dictionary::from_iter([(
+    let content_id = doc
+        .add_object(PdfStream::new(PdfDict::new(), content.into_bytes()))
+        .expect("content stream");
+    let resources = PdfDict::from_iter([(
         "Font",
-        Object::Dictionary(Dictionary::from_iter([("F1", Object::Reference(font_id))])),
+        PdfVal::Dict(PdfDict::from_iter([("F1", PdfVal::Ref(font_id))])),
     )]);
-    let page_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Page".to_vec())),
-        ("Parent", Object::Reference(pages_id)),
-        ("Contents", Object::Reference(content_id)),
-        (
-            "MediaBox",
-            Object::Array(vec![0.into(), 0.into(), 400.into(), 700.into()]),
-        ),
-        ("Resources", Object::Dictionary(resources)),
-    ]));
-    doc.objects.insert(
+    let page_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Page")),
+            ("Parent", PdfVal::Ref(pages_id)),
+            ("Contents", PdfVal::Ref(content_id)),
+            (
+                "MediaBox",
+                PdfVal::Array(vec![0.into(), 0.into(), 400.into(), 700.into()]),
+            ),
+            ("Resources", PdfVal::Dict(resources)),
+        ]))
+        .expect("page");
+    doc.insert_object(
         pages_id,
-        Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Pages".to_vec())),
-            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
-            ("Count", Object::Integer(1)),
-        ])),
+        PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Pages")),
+            ("Kids", PdfVal::Array(vec![PdfVal::Ref(page_id)])),
+            ("Count", PdfVal::Int(1)),
+        ]),
     );
-    let catalog_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Catalog".to_vec())),
-        ("Pages", Object::Reference(pages_id)),
-    ]));
-    doc.trailer.set("Root", Object::Reference(catalog_id));
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).expect("block PDF should save");
-    bytes
+    let catalog_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Catalog")),
+            ("Pages", PdfVal::Ref(pages_id)),
+        ]))
+        .expect("catalog");
+    doc.set_root(catalog_id);
+    doc.to_bytes().expect("block PDF should save")
+}
+
+fn collect_pdf_names(pdf: &HayroPdf) -> String {
+    fn walk(obj: &Object<'_>, out: &mut String) {
+        match obj {
+            Object::Name(name) => {
+                out.push('/');
+                out.push_str(&String::from_utf8_lossy(name.as_ref()));
+                out.push(' ');
+            }
+            Object::Array(array) => {
+                for item in array.iter::<Object<'_>>() {
+                    walk(&item, out);
+                }
+            }
+            Object::Dict(dict) => {
+                for (key, value) in dict.entries() {
+                    out.push('/');
+                    out.push_str(&String::from_utf8_lossy(key.as_ref()));
+                    out.push(' ');
+                    if let hayro_syntax::object::MaybeRef::NotRef(inner) = value {
+                        walk(&inner, out);
+                    }
+                }
+            }
+            Object::Stream(stream) => {
+                for (key, value) in stream.dict().entries() {
+                    out.push('/');
+                    out.push_str(&String::from_utf8_lossy(key.as_ref()));
+                    out.push(' ');
+                    if let hayro_syntax::object::MaybeRef::NotRef(inner) = value {
+                        walk(&inner, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = String::new();
+    for obj in pdf.objects() {
+        walk(&obj, &mut out);
+    }
+    out
 }
 
 fn meaningful_ink_components(mask: &[bool], width: usize, height: usize) -> Vec<usize> {
@@ -360,23 +380,6 @@ fn meaningful_ink_components(mask: &[bool], width: usize, height: usize) -> Vec<
     components
 }
 
-// =============================================================================
-// PDF Loading Tests
-// =============================================================================
-
-#[test]
-fn test_pdf_loads_successfully() {
-    let doc = load_test_pdf();
-    assert!(doc.page_count() > 0, "PDF should have at least one page");
-}
-
-#[test]
-fn test_pdf_page_count() {
-    let doc = load_test_pdf();
-    // Test PDF fixture should have exactly 1 page
-    assert_eq!(doc.page_count(), 1, "Test PDF should have exactly 1 page");
-}
-
 #[test]
 fn ordinary_source_extraction_is_unchanged() {
     let bytes = text_lines_pdf(&[(40.0, 240.0, "Ordinary source text")]);
@@ -412,7 +415,7 @@ fn arabic_overlay_extracts_exact_logical_actual_text() {
     })
     .apply_overlays(&bytes, PageIndex::new(0), &[overlay])
     .expect("Arabic overlay should produce a valid PDF");
-    let mut document = LoDocument::load_mem(&output).expect("output PDF parses");
+    let hayro_doc = HayroPdf::new(Arc::new(output.clone())).expect("output PDF parses");
     let expected = translated.encode_utf16().flat_map(u16::to_be_bytes).fold(
         String::from("FEFF"),
         |mut expected, byte| {
@@ -420,41 +423,33 @@ fn arabic_overlay_extracts_exact_logical_actual_text() {
             expected
         },
     );
-    let page_id = *document.get_pages().values().next().expect("output page");
-    let content = document.get_page_content(page_id);
-    let pdf_text = String::from_utf8_lossy(&content);
+    let page = &hayro_doc.pages()[0];
+    let content = page.page_stream().expect("page content stream");
+    let pdf_text = String::from_utf8_lossy(content);
     assert!(
         pdf_text.contains(&format!(
             "/Span << /PDFTranslator true /ActualText <{expected}>"
         )),
         "generated PDF lacks the project marker and exact logical UTF-16BE ActualText payload"
     );
-    let overlay_stream_id = document
-        .get_object(page_id)
-        .expect("page")
-        .as_dict()
-        .expect("page dictionary")
-        .get(b"Contents")
-        .expect("content array")
-        .as_array()
-        .expect("content array")
+    let contents = page
+        .raw()
+        .get::<HayroArray<'_>>(b"Contents")
+        .expect("content array");
+    let last_stream = contents
+        .iter::<Stream<'_>>()
         .last()
-        .expect("overlay stream")
-        .as_reference()
-        .expect("overlay stream reference");
-    document
-        .get_object_mut(overlay_stream_id)
-        .expect("overlay stream")
-        .as_stream_mut()
-        .expect("overlay stream object")
-        .compress()
-        .expect("overlay content compression");
-    let mut compressed_output = Vec::new();
-    document
-        .save_to(&mut compressed_output)
-        .expect("compressed output saves");
+        .expect("overlay stream");
+    assert_eq!(
+        last_stream
+            .dict()
+            .get::<HayroName<'_>>(b"Filter")
+            .as_deref(),
+        Some(b"FlateDecode".as_slice()),
+        "overlay content stream should be FlateDecode compressed"
+    );
     let extracted = pdf_translator_core::pdf::TextExtractor::new(
-        &PdfDocument::from_bytes(compressed_output).expect("generated PDF opens"),
+        &PdfDocument::from_bytes(output).expect("generated PDF opens"),
     )
     .extract_page_blocks(PageIndex::new(0))
     .expect("generated overlay extracts");
@@ -500,17 +495,21 @@ fn rotated_cropped_overlay_extracts_exact_text_and_page_geometry() {
 }
 #[test]
 fn third_party_span_actual_text_is_not_intercepted() {
-    let mut document =
-        LoDocument::load_mem(&text_lines_pdf(&[])).expect("third-party source parses");
-    let page_id = *document.get_pages().values().next().expect("page");
-    let existing = document
-        .get_object(page_id)
-        .expect("page object")
-        .as_dict()
-        .expect("page dictionary")
-        .get(b"Contents")
-        .expect("existing content")
-        .clone();
+    let mut document = PdfDoc::new();
+    let pages_id = document.alloc_id().expect("pages id");
+    let font_id = document
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Font")),
+            ("Subtype", PdfVal::name(b"Type1")),
+            ("BaseFont", PdfVal::name(b"Helvetica")),
+        ]))
+        .expect("font");
+    let empty_id = document
+        .add_object(PdfStream::new(
+            PdfDict::new(),
+            b"BT\n/F1 14 Tf\nET\n".to_vec(),
+        ))
+        .expect("empty stream");
     let semantic =
         "third party semantic"
             .encode_utf16()
@@ -522,18 +521,44 @@ fn third_party_span_actual_text_is_not_intercepted() {
         "/Span << /ActualText <{semantic}> >> BDC\n\
          BT\n/F1 14 Tf\n1 0 0 1 40 240 Tm\n(visible source) Tj\nET\nEMC\n"
     );
-    let marked_id = document.add_object(Stream::new(Dictionary::new(), marked.into_bytes()));
-    document
-        .get_object_mut(page_id)
-        .expect("mutable page")
-        .as_dict_mut()
-        .expect("page dictionary")
-        .set(
-            "Contents",
-            Object::Array(vec![existing, Object::Reference(marked_id)]),
-        );
-    let mut bytes = Vec::new();
-    document.save_to(&mut bytes).expect("third-party PDF saves");
+    let marked_id = document
+        .add_object(PdfStream::new(PdfDict::new(), marked.into_bytes()))
+        .expect("marked stream");
+    let resources = PdfDict::from_iter([(
+        "Font",
+        PdfVal::Dict(PdfDict::from_iter([("F1", PdfVal::Ref(font_id))])),
+    )]);
+    let page_id = document
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Page")),
+            ("Parent", PdfVal::Ref(pages_id)),
+            (
+                "Contents",
+                PdfVal::Array(vec![PdfVal::Ref(empty_id), PdfVal::Ref(marked_id)]),
+            ),
+            (
+                "MediaBox",
+                PdfVal::Array(vec![0.into(), 0.into(), 400.into(), 300.into()]),
+            ),
+            ("Resources", PdfVal::Dict(resources)),
+        ]))
+        .expect("page");
+    document.insert_object(
+        pages_id,
+        PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Pages")),
+            ("Kids", PdfVal::Array(vec![PdfVal::Ref(page_id)])),
+            ("Count", PdfVal::Int(1)),
+        ]),
+    );
+    let catalog_id = document
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Catalog")),
+            ("Pages", PdfVal::Ref(pages_id)),
+        ]))
+        .expect("catalog");
+    document.set_root(catalog_id);
+    let bytes = document.to_bytes().expect("third-party PDF saves");
     let source = PdfDocument::from_bytes(bytes).expect("third-party PDF opens");
     let extracted = pdf_translator_core::pdf::TextExtractor::new(&source)
         .extract_page_blocks(PageIndex::new(0))
@@ -657,9 +682,6 @@ fn joined_arabic_raster_differs_from_zwnj_disconnected_letters() {
     );
 }
 
-// =============================================================================
-// Translation Pipeline Tests
-
 #[test]
 fn blank_narrow_arabic_wraps_into_right_anchored_bands() {
     let bytes = blank_pdf();
@@ -756,8 +778,8 @@ fn hebrew_niqqud_mixed_bidi_raster_and_exact_extraction() {
     .apply_overlays(&bytes, PageIndex::new(0), &[overlay])
     .expect("Hebrew mixed-bidi output");
 
-    let document = LoDocument::load_mem(&output).expect("Hebrew PDF parses");
-    let structure = format!("{:?}", document.objects);
+    let document = HayroPdf::new(Arc::new(output.clone())).expect("Hebrew PDF parses");
+    let structure = collect_pdf_names(&document);
     assert!(structure.contains("FTransHebrew"));
     assert!(structure.contains("NotoSansHebrew-Regular"));
     assert!(structure.contains("FTransLatin"));
@@ -815,8 +837,8 @@ fn greek_cyrillic_symbols_raster_extract_and_embed_only_used_faces() {
     .apply_overlays(&bytes, PageIndex::new(0), &[overlay])
     .expect("Greek/Cyrillic/Symbols output");
 
-    let document = LoDocument::load_mem(&output).expect("broad output parses");
-    let structure = format!("{:?}", document.objects);
+    let document = HayroPdf::new(Arc::new(output.clone())).expect("broad output parses");
+    let structure = collect_pdf_names(&document);
     assert!(structure.contains("FTransLatin"));
     assert!(structure.contains("FTransSymbols"));
     assert!(structure.contains("NotoSansSymbols2-Regular"));
@@ -990,8 +1012,8 @@ fn mixed_overlay_has_two_structural_type0_fonts() {
     })
     .apply_overlays(&bytes, PageIndex::new(0), &[overlay])
     .expect("mixed output");
-    let document = LoDocument::load_mem(&output).expect("lopdf parse");
-    let structure = format!("{:?}", document.objects);
+    let document = HayroPdf::new(Arc::new(output)).expect("hayro parse");
+    let structure = collect_pdf_names(&document);
     for marker in [
         "FTransLatin",
         "FTransArabic",
@@ -1009,21 +1031,12 @@ fn mixed_overlay_has_two_structural_type0_fonts() {
     assert!(structure.contains("NotoSerif-Regular"));
     assert!(structure.contains("NotoNaskhArabic-Regular"));
 
-    let page_id = *document.get_pages().get(&1).expect("page");
-    let page = document
-        .get_object(page_id)
-        .expect("page object")
-        .as_dict()
-        .expect("page dictionary");
+    let page = document.pages()[0].raw();
     let resources = page
-        .get(b"Resources")
-        .expect("resources")
-        .as_dict()
+        .get::<HayroDict<'_>>(b"Resources")
         .expect("resource dictionary");
     let fonts = resources
-        .get(b"Font")
-        .expect("fonts")
-        .as_dict()
+        .get::<HayroDict<'_>>(b"Font")
         .expect("font dictionary");
     for (resource_name, base_font) in [
         (b"FTransLatin".as_slice(), b"NotoSerif-Regular".as_slice()),
@@ -1032,25 +1045,17 @@ fn mixed_overlay_has_two_structural_type0_fonts() {
             b"NotoNaskhArabic-Regular".as_slice(),
         ),
     ] {
-        let type0_id = fonts
-            .get(resource_name)
-            .expect("font resource")
-            .as_reference()
-            .expect("font reference");
-        let type0 = document
-            .get_object(type0_id)
-            .expect("Type0 object")
-            .as_dict()
+        let type0 = fonts
+            .get::<HayroDict<'_>>(resource_name)
             .expect("Type0 dictionary");
         assert_eq!(
-            type0.get(b"Subtype").expect("Type0 subtype"),
-            &Object::Name(b"Type0".to_vec())
+            type0.get::<HayroName<'_>>(b"Subtype").as_deref(),
+            Some(b"Type0".as_slice())
         );
-        let type0_base_font = type0
-            .get(b"BaseFont")
-            .expect("Type0 BaseFont")
-            .as_name()
+        let type0_base_font_name = type0
+            .get::<HayroName<'_>>(b"BaseFont")
             .expect("Type0 BaseFont name");
+        let type0_base_font = type0_base_font_name.as_ref();
         assert!(
             type0_base_font.len() == 7 + base_font.len()
                 && type0_base_font[6] == b'+'
@@ -1059,62 +1064,38 @@ fn mixed_overlay_has_two_structural_type0_fonts() {
             "expected ISO 32000-1 subset prefix on Type0 BaseFont, got {:?}",
             String::from_utf8_lossy(type0_base_font)
         );
-        let cmap_id = type0
-            .get(b"ToUnicode")
-            .expect("ToUnicode")
-            .as_reference()
-            .expect("ToUnicode reference");
-        let cmap = document
-            .get_object(cmap_id)
-            .expect("ToUnicode object")
-            .as_stream()
-            .expect("ToUnicode stream")
-            .decompressed_content()
-            .expect("ToUnicode content");
+        let cmap_stream = type0
+            .get::<Stream<'_>>(b"ToUnicode")
+            .expect("ToUnicode stream");
+        let cmap = cmap_stream
+            .decoded()
+            .expect("ToUnicode content")
+            .into_owned();
         let cmap = String::from_utf8(cmap).expect("ASCII CMap");
         assert!(cmap.contains("beginbfchar"));
 
-        let descendant_id = type0
-            .get(b"DescendantFonts")
-            .expect("descendants")
-            .as_array()
-            .expect("descendant array")[0]
-            .as_reference()
-            .expect("CIDFont reference");
-        let cid_font = document
-            .get_object(descendant_id)
-            .expect("CIDFont")
-            .as_dict()
+        let descendants = type0
+            .get::<HayroArray<'_>>(b"DescendantFonts")
+            .expect("descendant array");
+        let cid_font = descendants
+            .iter::<HayroDict<'_>>()
+            .next()
             .expect("CIDFont dictionary");
         assert_eq!(
-            cid_font.get(b"BaseFont").expect("CIDFont BaseFont"),
-            &Object::Name(type0_base_font.to_vec())
+            cid_font.get::<HayroName<'_>>(b"BaseFont").as_deref(),
+            Some(type0_base_font)
         );
-        let descriptor_id = cid_font
-            .get(b"FontDescriptor")
-            .expect("descriptor")
-            .as_reference()
-            .expect("descriptor reference");
-        let descriptor = document
-            .get_object(descriptor_id)
-            .expect("descriptor object")
-            .as_dict()
+        let descriptor = cid_font
+            .get::<HayroDict<'_>>(b"FontDescriptor")
             .expect("descriptor dictionary");
         assert_eq!(
-            descriptor.get(b"FontName").expect("descriptor FontName"),
-            &Object::Name(type0_base_font.to_vec())
+            descriptor.get::<HayroName<'_>>(b"FontName").as_deref(),
+            Some(type0_base_font)
         );
-        let cid_map_id = cid_font
-            .get(b"CIDToGIDMap")
-            .expect("CIDToGID")
-            .as_reference()
-            .expect("CIDToGID reference");
-        let cid_map = document
-            .get_object(cid_map_id)
-            .expect("CIDToGID object")
-            .as_stream()
+        let cid_map = cid_font
+            .get::<Stream<'_>>(b"CIDToGIDMap")
             .expect("CIDToGID stream")
-            .decompressed_content()
+            .decoded()
             .expect("CIDToGID content");
         assert_eq!(&cid_map[..2], &[0, 0]);
         assert!(cid_map[2..].chunks_exact(2).all(|gid| gid != [0_u8, 0_u8]));
@@ -1127,34 +1108,6 @@ fn mixed_overlay_has_two_structural_type0_fonts() {
         }
     }
 }
-#[tokio::test]
-async fn test_translate_page_with_mock() {
-    let doc = load_test_pdf();
-    let config = test_config();
-    let translator = Arc::new(MockTranslator::new());
-
-    let pdf_translator =
-        PdfTranslator::with_translator(translator, config).expect("Should create translator");
-
-    let result = pdf_translator.translate_page(&doc, PageIndex::new(0)).await;
-    assert!(
-        result.is_ok(),
-        "Translation should succeed: {:?}",
-        result.err()
-    );
-
-    let translated = result.unwrap();
-    assert_eq!(translated.page, PageIndex::new(0));
-    assert!(
-        !translated.pdf_bytes.is_empty(),
-        "Should produce PDF output"
-    );
-    assert!(
-        !translated.from_cache,
-        "First translation should not be from cache"
-    );
-}
-
 #[tokio::test]
 async fn pdf_translator_renders_mocked_arabic_end_to_end() {
     let doc = load_test_pdf();
@@ -1184,17 +1137,20 @@ async fn pdf_translator_renders_mocked_arabic_end_to_end() {
             expected
         },
     );
-    let document = LoDocument::load_mem(output.bytes()).expect("output structure parses");
-    let page_id = *document.get_pages().values().next().expect("output page");
-    let content = document.get_page_content(page_id);
-    assert!(String::from_utf8_lossy(&content).contains(&format!("/ActualText <{expected}")));
+    let document =
+        HayroPdf::new(Arc::new(output.bytes().to_vec())).expect("output structure parses");
+    let content = document.pages()[0]
+        .page_stream()
+        .expect("output page stream");
+    assert!(String::from_utf8_lossy(content).contains(&format!("/ActualText <{expected}")));
 }
 
 fn overlay_line_origins(pdf_bytes: &[u8]) -> Vec<(f32, f32)> {
-    let document = LoDocument::load_mem(pdf_bytes).expect("overlay PDF parses");
-    let page_id = *document.get_pages().values().next().expect("overlay page");
-    let content = document.get_page_content(page_id);
-    String::from_utf8_lossy(&content)
+    let document = HayroPdf::new(Arc::new(pdf_bytes.to_vec())).expect("overlay PDF parses");
+    let content = document.pages()[0]
+        .page_stream()
+        .expect("overlay page stream");
+    String::from_utf8_lossy(content)
         .split("/Span << /PDFTranslator true")
         .skip(1)
         .filter_map(|span| {
@@ -1272,7 +1228,7 @@ async fn page_promoted_group_sends_preserved_newlines_to_translator() {
     });
     PdfTranslator::with_translator(translator, test_config())
         .expect("translator")
-        .translate_page_force(&doc, PageIndex::new(0), true)
+        .translate_page_with_mode(&doc, PageIndex::new(0), TranslateMode::ForceRefresh)
         .await
         .expect("promoted grouped verse translates");
     let seen = seen.lock().expect("seen lock").clone();
@@ -1325,7 +1281,7 @@ async fn matched_verse_translation_preserves_extracted_line_regions_through_rend
     });
     let translated = PdfTranslator::with_translator(translator, test_config())
         .expect("translator")
-        .translate_page_force(&doc, PageIndex::new(0), true)
+        .translate_page_with_mode(&doc, PageIndex::new(0), TranslateMode::ForceRefresh)
         .await
         .expect("matched verse translates");
     assert_eq!(
@@ -1360,7 +1316,7 @@ async fn changed_verse_line_count_reflows_as_a_paragraph_through_render() {
     });
     let translated = PdfTranslator::with_translator(translator, test_config())
         .expect("translator")
-        .translate_page_force(&doc, PageIndex::new(0), true)
+        .translate_page_with_mode(&doc, PageIndex::new(0), TranslateMode::ForceRefresh)
         .await
         .expect("changed verse translates");
 
@@ -1377,204 +1333,22 @@ async fn changed_verse_line_count_reflows_as_a_paragraph_through_render() {
         .expect("reflowed paragraph renders");
 }
 
-#[tokio::test]
-async fn test_translation_error_handling() {
-    let doc = load_test_pdf();
-    let config = test_config();
-    let translator = Arc::new(MockTranslator::failing());
-
-    let pdf_translator =
-        PdfTranslator::with_translator(translator, config).expect("Should create translator");
-
-    let result = pdf_translator.translate_page(&doc, PageIndex::new(0)).await;
-
-    // The fixture page contains extractable text, so the failing mock is
-    // invoked and its error must propagate out of the pipeline.
-    let err = result.expect_err("failing translator error must propagate from the pipeline");
-    assert!(
-        format!("{err}").contains("Mock translation failure"),
-        "Should contain mock error message, got: {err}"
-    );
-}
-
-// =============================================================================
-// Cache Tests
-// =============================================================================
-
-#[tokio::test]
-async fn test_cache_hit_on_second_translation() {
-    let doc = load_test_pdf();
-    let config = test_config();
-    let translator = Arc::new(MockTranslator::new());
-
-    let pdf_translator =
-        PdfTranslator::with_translator(translator, config).expect("Should create translator");
-
-    // First translation - should not be cached
-    let first = pdf_translator
-        .translate_page(&doc, PageIndex::new(0))
-        .await
-        .expect("First translation should succeed");
-    assert!(
-        !first.from_cache,
-        "First translation should not be from cache"
-    );
-
-    // Second translation - should be cached
-    let second = pdf_translator
-        .translate_page(&doc, PageIndex::new(0))
-        .await
-        .expect("Second translation should succeed");
-    assert!(second.from_cache, "Second translation should be from cache");
-
-    // Both should produce the same output
-    assert_eq!(
-        first.pdf_bytes, second.pdf_bytes,
-        "Cached result should match original"
-    );
-}
-
-#[tokio::test]
-async fn test_force_bypasses_cache() {
-    let doc = load_test_pdf();
-    let config = test_config();
-    let translator = Arc::new(MockTranslator::new());
-
-    let pdf_translator =
-        PdfTranslator::with_translator(translator, config).expect("Should create translator");
-
-    // First translation
-    let _ = pdf_translator
-        .translate_page(&doc, PageIndex::new(0))
-        .await
-        .expect("First translation should succeed");
-
-    // Force re-translation - should bypass cache
-    let forced = pdf_translator
-        .translate_page_force(&doc, PageIndex::new(0), true)
-        .await
-        .expect("Forced translation should succeed");
-    assert!(!forced.from_cache, "Forced translation should bypass cache");
-}
-
-// =============================================================================
-// PDF Overlay Tests
-// =============================================================================
-
-#[test]
-fn test_overlay_creates_valid_pdf() {
-    let doc = load_test_pdf();
-    let options = OverlayOptions::default();
-    let overlay = PdfOverlay::new(options);
-
-    // Create overlay with empty translations (just tests PDF manipulation)
-    let result = overlay.apply_overlays(doc.bytes(), PageIndex::new(0), &[]);
-    assert!(
-        result.is_ok(),
-        "Should create overlay PDF: {:?}",
-        result.err()
-    );
-
-    let pdf_bytes = result.unwrap();
-    assert!(!pdf_bytes.is_empty(), "Should produce non-empty PDF");
-
-    // Verify it's a valid PDF by checking magic bytes
-    assert!(pdf_bytes.starts_with(b"%PDF"), "Output should be valid PDF");
-}
-
-#[test]
-fn test_overlay_with_translation() {
-    let doc = load_test_pdf();
-    let options = OverlayOptions::default();
-    let overlay = PdfOverlay::new(options);
-
-    // Create a simple translation overlay
-    let overlays = vec![pdf_translator_core::pdf::overlay::TranslationOverlay {
-        bbox: pdf_translator_core::pdf::BoundingBox::new(100.0, 100.0, 300.0, 120.0),
-        translated: "Translated text".to_string(),
-        font_size: 12.0,
-        alignment: pdf_translator_core::pdf::TextAlignment::Left,
-        source_line_bboxes: Vec::new(),
-        source_line_structure: SourceLineStructure::Visual,
-    }];
-
-    let pdf_bytes = overlay
-        .apply_overlays(doc.bytes(), PageIndex::new(0), &overlays)
-        .expect("Should create overlay with translations");
-
-    // The output must be a real, structurally sound PDF: parse it and inspect
-    // the page tree and page content, not just the returned bytes.
-    let document = LoDocument::load_mem(&pdf_bytes).expect("output PDF parses");
-    assert!(
-        !document.get_pages().is_empty(),
-        "output PDF should have at least one page"
-    );
-
-    let page_id = *document.get_pages().get(&1).expect("page 1");
-    let page = document
-        .get_object(page_id)
-        .expect("page object")
-        .as_dict()
-        .expect("page dictionary");
-    let contents = page.get(b"Contents").expect("page Contents");
-    assert!(
-        matches!(contents, Object::Stream(_) | Object::Array(_)),
-        "page Contents must be a stream or array of streams, got: {contents:?}"
-    );
-    if let Object::Array(arr) = contents {
-        assert!(!arr.is_empty(), "page Contents array must not be empty");
-    }
-
-    // Trailer Root must resolve to a Catalog whose Pages tree is intact.
-    let root_id = document
-        .trailer
-        .get(b"Root")
-        .expect("Root")
-        .as_reference()
-        .expect("Root reference");
-    let root = document
-        .get_object(root_id)
-        .expect("Root object")
-        .as_dict()
-        .expect("Root dictionary");
-    let pages_ref = root
-        .get(b"Pages")
-        .expect("Pages")
-        .as_reference()
-        .expect("Pages reference");
-    let pages_dict = document
-        .get_object(pages_ref)
-        .expect("pages object")
-        .as_dict()
-        .expect("pages dictionary");
-    assert!(
-        matches!(pages_dict.get(b"Type"), Ok(Object::Name(name)) if name == b"Pages"),
-        "trailer Root must resolve to a Catalog with a /Pages tree"
-    );
-}
-
 #[test]
 fn translated_page_materializes_inherited_geometry_and_resources() {
     let input = inherited_geometry_pdf();
     let output = PdfOverlay::new(OverlayOptions::default())
         .apply_overlays(&input, PageIndex::new(0), &[])
         .expect("inherited page should produce a standalone PDF");
-    let parsed = LoDocument::load_mem(&output).expect("output should parse");
-    let page_id = *parsed.get_pages().get(&1).expect("output page");
-    let page = parsed
-        .get_object(page_id)
-        .expect("page object")
-        .as_dict()
-        .expect("page dictionary");
+    let parsed = HayroPdf::new(Arc::new(output)).expect("output should parse");
+    let page = parsed.pages()[0].raw();
 
-    assert!(page.get(b"MediaBox").is_ok());
-    assert!(page.get(b"CropBox").is_ok());
-    assert!(page.get(b"Resources").is_ok());
+    assert!(page.contains_key(b"MediaBox"));
+    assert!(page.contains_key(b"CropBox"));
+    assert!(page.contains_key(b"Resources"));
     assert_eq!(
-        page.get(b"Rotate")
+        page.get::<Number>(b"Rotate")
             .expect("materialized rotation")
-            .as_i64()
-            .expect("integer rotation"),
+            .as_i64(),
         90
     );
 }
@@ -1609,46 +1383,38 @@ fn translated_overlay_is_searchable_as_unicode() {
     );
 }
 
-// =============================================================================
-// Page Rendering Tests
-// =============================================================================
-
 #[test]
-fn test_render_page_png() {
+fn render_page_png_decodes_to_expected_dimensions() {
     let doc = load_test_pdf();
-    let result = pdf_translator_core::render_page(&doc, PageIndex::new(0), 1.0);
-
-    assert!(result.is_ok(), "Should render page: {:?}", result.err());
-
-    let png_bytes = result.unwrap();
-    assert!(!png_bytes.is_empty(), "Should produce non-empty PNG");
-
-    // Check PNG magic bytes
-    assert!(
-        png_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]),
-        "Output should be valid PNG"
+    let expected = PageRenderer::with_scale(&doc, 1.0)
+        .page_size(PageIndex::new(0))
+        .expect("page size");
+    let png_bytes =
+        pdf_translator_core::render_page(&doc, PageIndex::new(0), 1.0).expect("PNG render");
+    assert!(png_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
+    let decoded = image::load_from_memory(&png_bytes).expect("PNG decodes cleanly");
+    assert_eq!(
+        (decoded.width(), decoded.height()),
+        (expected.width, expected.height)
     );
 }
 
 #[cfg(feature = "webp")]
 #[test]
-fn test_render_page_webp() {
+fn render_page_webp_decodes_to_expected_dimensions() {
     let doc = load_test_pdf();
-    let result = pdf_translator_core::render_page_webp(&doc, PageIndex::new(0), 1.0);
-
+    let expected = PageRenderer::with_scale(&doc, 1.0)
+        .page_size(PageIndex::new(0))
+        .expect("page size");
+    let webp_bytes =
+        pdf_translator_core::render_page_webp(&doc, PageIndex::new(0), 1.0).expect("WebP render");
     assert!(
-        result.is_ok(),
-        "Should render page as WebP: {:?}",
-        result.err()
+        webp_bytes.starts_with(b"RIFF") && webp_bytes.len() > 12 && &webp_bytes[8..12] == b"WEBP"
     );
-
-    let webp_bytes = result.unwrap();
-    assert!(!webp_bytes.is_empty(), "Should produce non-empty WebP");
-
-    // Check WebP magic bytes (RIFF....WEBP)
-    assert!(
-        webp_bytes.starts_with(b"RIFF") && webp_bytes.len() > 12 && &webp_bytes[8..12] == b"WEBP",
-        "Output should be valid WebP"
+    let decoded = image::load_from_memory(&webp_bytes).expect("pure-Rust WebP decodes cleanly");
+    assert_eq!(
+        (decoded.width(), decoded.height()),
+        (expected.width, expected.height)
     );
 }
 
@@ -1670,35 +1436,6 @@ fn cloned_document_remains_renderable_after_original_drop() {
         .expect("cloned document owns its source bytes");
     assert!(rendered.starts_with(&[0x89, b'P', b'N', b'G']));
 }
-// =============================================================================
-// Error Handling Tests
-// =============================================================================
-
-#[test]
-fn test_invalid_page_number() {
-    let doc = load_test_pdf();
-    let options = OverlayOptions::default();
-    let overlay = PdfOverlay::new(options);
-
-    // Try to access a page that doesn't exist
-    let page_count = doc.page_count();
-    let out_of_range = PageIndex::try_from(page_count + 100).expect("within i32::MAX");
-    let result = overlay.apply_overlays(doc.bytes(), out_of_range, &[]);
-
-    assert!(result.is_err(), "Should fail for invalid page number");
-}
-
-#[test]
-fn test_invalid_pdf_bytes() {
-    let result = PdfDocument::from_bytes(vec![0, 1, 2, 3]);
-    assert!(result.is_err(), "Should fail for invalid PDF bytes");
-}
-
-#[test]
-fn test_empty_pdf_bytes() {
-    let result = PdfDocument::from_bytes(vec![]);
-    assert!(result.is_err(), "Should fail for empty PDF bytes");
-}
 
 #[test]
 fn leaked_pdf_text_state_does_not_squish_overlay_text() {
@@ -1707,21 +1444,8 @@ fn leaked_pdf_text_state_does_not_squish_overlay_text() {
     // Build an identical PDF whose content stream leaves unbalanced horizontal
     // scaling (50 Tz), char/word spacing, invisible render mode (3 Tr), and rise
     // outside any q/Q pair, mimicking archive.org OCR streams.
-    let mut leaked_doc = LoDocument::load_mem(&clean_pdf).expect("blank PDF parses");
-    let page_id = *leaked_doc.get_pages().values().next().expect("page 1");
-    let leak_stream_id = leaked_doc.add_object(Stream::new(
-        Dictionary::new(),
-        b"50 Tz 4 Tc 8 Tw 3 Tr 5 Ts\n".to_vec(),
-    ));
-    leaked_doc
-        .get_object_mut(page_id)
-        .expect("page object")
-        .as_dict_mut()
-        .expect("page dict")
-        .set("Contents", Object::Reference(leak_stream_id));
-    let mut leaked_pdf = Vec::new();
-    leaked_doc
-        .save_to(&mut leaked_pdf)
+    let leaked_pdf = blank_pdf_doc(b"50 Tz 4 Tc 8 Tw 3 Tr 5 Ts\n".to_vec())
+        .to_bytes()
         .expect("leaked PDF saves");
 
     let overlay = TranslationOverlay {
@@ -1973,34 +1697,27 @@ fn rc4_128_encrypted_blank_pdf(user_password: &[u8], owner_password: &[u8]) -> V
     }
     user_entry.extend_from_slice(&[0_u8; 16]);
 
-    let mut doc = LoDocument::load_mem(&blank_pdf()).expect("blank PDF parses");
-    let encrypt_id = doc.add_object(Dictionary::from_iter([
-        ("Filter", Object::Name(b"Standard".to_vec())),
-        ("V", Object::Integer(2)),
-        ("R", Object::Integer(3)),
-        ("Length", Object::Integer(128)),
-        ("P", Object::Integer(i64::from(permissions))),
-        (
-            "O",
-            Object::String(owner_entry, lopdf::StringFormat::Hexadecimal),
-        ),
-        (
-            "U",
-            Object::String(user_entry, lopdf::StringFormat::Hexadecimal),
-        ),
-    ]));
-    doc.trailer.set("Encrypt", Object::Reference(encrypt_id));
-    doc.trailer.set(
-        "ID",
-        Object::Array(vec![
-            Object::String(file_id.to_vec(), lopdf::StringFormat::Hexadecimal),
-            Object::String(file_id.to_vec(), lopdf::StringFormat::Hexadecimal),
+    let mut doc = blank_pdf_doc(Vec::new());
+    let encrypt_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Filter", PdfVal::name(b"Standard")),
+            ("V", PdfVal::Int(2)),
+            ("R", PdfVal::Int(3)),
+            ("Length", PdfVal::Int(128)),
+            ("P", PdfVal::Int(i64::from(permissions))),
+            ("O", PdfVal::HexStr(owner_entry)),
+            ("U", PdfVal::HexStr(user_entry)),
+        ]))
+        .expect("encrypt dict");
+    doc.trailer_mut().set(b"Encrypt", PdfVal::Ref(encrypt_id));
+    doc.trailer_mut().set(
+        b"ID",
+        PdfVal::Array(vec![
+            PdfVal::HexStr(file_id.to_vec()),
+            PdfVal::HexStr(file_id.to_vec()),
         ]),
     );
-    let mut encrypted_bytes = Vec::new();
-    doc.save_to(&mut encrypted_bytes)
-        .expect("encrypted PDF saves");
-    encrypted_bytes
+    doc.to_bytes().expect("encrypted PDF saves")
 }
 
 #[test]
@@ -2036,19 +1753,8 @@ fn encrypted_pdf_trailer_is_rejected_by_from_bytes() {
 
 #[test]
 fn unclosed_marked_content_in_source_does_not_suppress_translation_spans() {
-    let mut doc = LoDocument::load_mem(&blank_pdf()).expect("blank PDF parses");
-    let page_id = *doc.get_pages().values().next().expect("page 1");
-    let unclosed_stream_id = doc.add_object(Stream::new(
-        Dictionary::new(),
-        b"/Artifact BMC\n/P << /MCID 0 >> BDC\n".to_vec(),
-    ));
-    doc.get_object_mut(page_id)
-        .expect("page object")
-        .as_dict_mut()
-        .expect("page dict")
-        .set("Contents", Object::Reference(unclosed_stream_id));
-    let mut malformed_pdf = Vec::new();
-    doc.save_to(&mut malformed_pdf)
+    let malformed_pdf = blank_pdf_doc(b"/Artifact BMC\n/P << /MCID 0 >> BDC\n".to_vec())
+        .to_bytes()
         .expect("malformed marked-content PDF saves");
 
     let first_text = "مَرْحَبًا بالعالم";

@@ -1,5 +1,3 @@
-//! Binary entrypoint for `pdf-translator-web`.
-
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,6 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 use pdf_translator_core::AppConfig;
+use pdf_translator_core::config::DotEnv;
+use pdf_translator_core::telemetry::init_otlp_from_env_with_dotenv;
 use pdf_translator_web::{AppState, build_router};
 use tracing::{info, warn};
 use tracing_subscriber::filter::LevelFilter;
@@ -17,36 +17,44 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 #[command(name = "pdf-translator-web")]
 #[command(author, version, about = "PDF Translator Web Server", long_about = None)]
 struct Args {
-    /// Loopback IP address to bind to
-    #[arg(long, default_value = "127.0.0.1")]
+    #[arg(
+        long,
+        default_value = "127.0.0.1",
+        help = "Loopback IP address to bind to"
+    )]
     host: IpAddr,
 
-    /// Port to bind to
-    #[arg(short, long, default_value = "3000")]
+    #[arg(short, long, default_value = "3000", help = "Port to bind to")]
     port: u16,
 
-    /// OpenAI API base URL
-    #[arg(long, env = "OPENAI_API_BASE")]
+    #[arg(long, env = "OPENAI_API_BASE", help = "OpenAI API base URL")]
     api_base: Option<String>,
 
-    /// Model name for OpenAI-compatible API
-    #[arg(long, env = "OPENAI_MODEL")]
+    #[arg(
+        long,
+        env = "OPENAI_MODEL",
+        help = "Model name for OpenAI-compatible API"
+    )]
     model: Option<String>,
 
-    /// Config file containing translator settings and optional local font packs
-    #[arg(short, long)]
+    #[arg(
+        short,
+        long,
+        help = "Config file containing translator settings and optional local font packs"
+    )]
     config: Option<PathBuf>,
 
-    /// Verbose output
-    #[arg(short, long, action = clap::ArgAction::Count)]
+    #[arg(short, long, action = clap::ArgAction::Count, help = "Verbose output")]
     verbose: u8,
 
-    /// Static files directory (defaults to ./static or crate's static dir)
-    #[arg(long, env = "STATIC_DIR")]
+    #[arg(
+        long,
+        env = "STATIC_DIR",
+        help = "Static files directory (defaults to ./static or crate's static dir)"
+    )]
     static_dir: Option<String>,
 
-    /// Clear translation cache on startup
-    #[arg(long)]
+    #[arg(long, help = "Clear translation cache on startup")]
     clear_cache: bool,
 }
 
@@ -83,22 +91,33 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    dotenvy::dotenv().ok();
-
+    let dotenv = DotEnv::load_cwd();
     let args = Args::parse();
     if !args.host.is_loopback() {
         anyhow::bail!("refusing to bind non-loopback address {}", args.host);
     }
 
-    let api_key = std::env::var("OPENAI_API_KEY").ok();
+    let api_key = dotenv
+        .get_env("OPENAI_API_KEY")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     let default_level = match args.verbose {
         0 => "info",
         1 => "debug",
         _ => "trace",
     };
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
-    let otlp = pdf_translator_core::init_otlp_from_env("pdf-translator-web")
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(_) => {
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level))
+        }
+        Err(std::env::VarError::NotUnicode(_)) => EnvFilter::new(default_level),
+        Err(std::env::VarError::NotPresent) => dotenv
+            .get("RUST_LOG")
+            .filter(|directives| !directives.trim().is_empty())
+            .and_then(|directives| EnvFilter::try_new(directives).ok())
+            .unwrap_or_else(|| EnvFilter::new(default_level)),
+    };
+    let otlp = init_otlp_from_env_with_dotenv("pdf-translator-web", &dotenv)
         .context("Failed to initialize OTLP telemetry")?;
     let (otlp_layer, otlp_guard) = match otlp {
         Some((layer, guard)) => (Some(layer), Some(guard)),
@@ -121,10 +140,18 @@ async fn main() -> Result<()> {
     } else {
         AppConfig::load().context("Failed to load config file")?
     };
-    if let Some(api_base) = args.api_base {
+    if let Some(api_base) = args
+        .api_base
+        .or_else(|| dotenv.get_env("OPENAI_API_BASE"))
+        .filter(|value| !value.trim().is_empty())
+    {
         config.translator.api_base = api_base;
     }
-    if let Some(model) = args.model {
+    if let Some(model) = args
+        .model
+        .or_else(|| dotenv.get_env("OPENAI_MODEL"))
+        .filter(|value| !value.trim().is_empty())
+    {
         config.translator.model = model;
     }
     if api_key.is_some() {
@@ -147,7 +174,11 @@ async fn main() -> Result<()> {
         }
     });
 
-    let app = build_router(Arc::clone(&state), args.static_dir.as_deref());
+    let static_dir = args
+        .static_dir
+        .or_else(|| dotenv.get_env("STATIC_DIR"))
+        .filter(|value| !value.trim().is_empty());
+    let app = build_router(Arc::clone(&state), static_dir.as_deref());
     let addr = SocketAddr::new(args.host, args.port);
     info!("Starting server at http://{addr}");
 
@@ -157,8 +188,7 @@ async fn main() -> Result<()> {
         .await;
 
     cleanup_task.abort();
-    let _ = cleanup_task.await;
-    state.shutdown().await;
+    let (_, ()) = tokio::join!(cleanup_task, state.shutdown());
     if let Some(guard) = otlp_guard {
         guard.shutdown().await;
     }

@@ -1,6 +1,3 @@
-//! Core PDF translation pipeline: extraction, OpenAI-compatible translation,
-//! layered caching, OpenType shaping/layout, and PDF overlay rendering.
-
 pub mod cache;
 pub mod config;
 pub mod error;
@@ -10,43 +7,45 @@ pub mod translator;
 pub mod util;
 
 pub use cache::{
-    BLOCK_CACHE_VERSION, BlockTranslationKey, ContentKey, RENDER_CACHE_VERSION, RenderedPageKey,
-    TranslationCache,
+    BLOCK_CACHE_VERSION, BlockTranslationKey, BoundedCacheActor, BoundedCacheConfig, ContentKey,
+    DigestKey, MAX_PAGE_CACHE_ENTRY_BYTES, RENDER_CACHE_VERSION, RenderedPageKey, TranslationCache,
+    is_valid_pdf_payload,
 };
 pub use config::{
-    AppConfig, DEFAULT_SOURCE_LANG, DEFAULT_TARGET_LANG, FontPackConfig, FontPackKind, Lang,
-    LanguageOption, MAX_MEMORY_MAX_MB, MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, MIN_MEMORY_MAX_MB,
-    NormalizedRgb, TextColor, TranslatorCacheIdentity, TranslatorConfig, source_languages,
-    target_languages,
+    ApiKey, AppConfig, DEFAULT_SOURCE_LANG, DEFAULT_TARGET_LANG, DiskCachePolicy, FontPackConfig,
+    FontPackKind, Lang, LanguageOption, MAX_CONFIG_BYTES, MAX_MEMORY_MAX_MB, MAX_RETRY_COUNT,
+    MAX_RETRY_DELAY_MS, MIN_MEMORY_MAX_MB, MemoryCachePolicy, NormalizedRgb, SourceLang, TextColor,
+    TranslatorCacheIdentity, TranslatorConfig, source_languages, target_languages,
 };
 pub use error::{Error, Result};
-#[cfg(feature = "webp")]
-pub use pdf::render_single_page_webp;
 pub use pdf::{
-    BoundingBox, LineStructure, OverlayOptions, PageGeometry, PageIndex, PageRenderer,
-    PageRotation, PageSize, PdfDocument, PdfOverlay, PlacedLine, PositionedLine,
+    BoundingBox, LineStructure, OverlayOptions, PageBackground, PageGeometry, PageIndex,
+    PageRenderer, PageRotation, PageSize, PdfDocument, PdfOverlay, PlacedLine, PositionedLine,
     SourceLineStructure, TextAlignment, TextBlock, TextExtractor, TranslationOverlay, ValidRect,
-    render_single_page_png,
+    render_single_page_png, render_single_page_png_owned,
 };
+#[cfg(feature = "webp")]
+pub use pdf::{render_single_page_webp, render_single_page_webp_owned};
 pub use telemetry::{
-    OTEL_EXPORTER_OTLP_ENDPOINT_ENV, OTEL_SERVICE_NAME_ENV, OTLP_CHANNEL_CAPACITY, OtlpConfig,
-    OtlpEndpoint, OtlpLayer, OtlpTelemetryGuard, init_otlp_from_env, init_otlp_layer,
+    OTEL_EXPORTER_OTLP_ENDPOINT_ENV, OTEL_EXPORTER_OTLP_HEADERS_ENV,
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT_ENV, OTEL_SERVICE_NAME_ENV, OTLP_CHANNEL_CAPACITY,
+    OtlpConfig, OtlpEndpoint, OtlpLayer, OtlpTelemetryGuard, current_trace_context,
+    current_traceparent, init_otlp_from_env, init_otlp_layer, parse_traceparent,
 };
 pub use translator::{
-    OpenAiTranslator, Translator, ValidatedApiBase, create_translator,
-    create_translator_with_client,
+    OpenAiTranslator, PooledHttpClient, TranslateFuture, Translator, ValidatedApiBase,
+    create_translator, create_translator_with_client, create_translator_with_pooled_client,
 };
 pub use util::clear_translation_cache;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::stream::{self, StreamExt};
-use tracing::{debug, info, warn};
+use tracing::{Instrument, debug, error, info, info_span, warn};
 
-/// Upper bound on concurrent LLM requests issued for text blocks on a single page.
 const MAX_CONCURRENT_BLOCK_TRANSLATIONS: usize = 4;
 
-/// Validated, immutable snapshot of bundled and optional font bytes.
 #[derive(Clone)]
 pub struct FontRegistry {
     fonts: Arc<pdf::font::FontCollection>,
@@ -92,19 +91,87 @@ impl FontRegistry {
     }
 }
 
-/// Whether page translation produced overlaid output or fell back to the
-/// single-page untranslated original after an overlay error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslateMode {
+    Cached,
+    ForceRefresh,
+    Prefetch,
+}
+
+impl TranslateMode {
+    const fn bypass_cache(self) -> bool {
+        matches!(self, Self::ForceRefresh)
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cached => "cached",
+            Self::ForceRefresh => "force",
+            Self::Prefetch => "prefetch",
+        }
+    }
+
+    const fn log_suffix(self) -> &'static str {
+        match self {
+            Self::Cached => "",
+            Self::ForceRefresh => " (forced)",
+            Self::Prefetch => " (prefetch)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslationSource {
+    Fresh,
+    Cached,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageOutcome {
-    Translated,
+    Translated { source: TranslationSource },
     FallbackOriginal,
 }
 
 pub struct TranslatedPage {
     pub page: PageIndex,
     pub pdf_bytes: Vec<u8>,
-    pub from_cache: bool,
     pub outcome: PageOutcome,
+}
+
+impl TranslatedPage {
+    const fn translated(page: PageIndex, pdf_bytes: Vec<u8>, source: TranslationSource) -> Self {
+        Self {
+            page,
+            pdf_bytes,
+            outcome: PageOutcome::Translated { source },
+        }
+    }
+
+    const fn fallback(page: PageIndex, pdf_bytes: Vec<u8>) -> Self {
+        Self {
+            page,
+            pdf_bytes,
+            outcome: PageOutcome::FallbackOriginal,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_cache(&self) -> bool {
+        matches!(
+            self.outcome,
+            PageOutcome::Translated {
+                source: TranslationSource::Cached
+            }
+        )
+    }
+
+    #[must_use]
+    pub const fn source(&self) -> Option<TranslationSource> {
+        match self.outcome {
+            PageOutcome::Translated { source } => Some(source),
+            PageOutcome::FallbackOriginal => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for TranslatedPage {
@@ -112,10 +179,29 @@ impl std::fmt::Debug for TranslatedPage {
         f.debug_struct("TranslatedPage")
             .field("page", &self.page)
             .field("pdf_bytes_len", &self.pdf_bytes.len())
-            .field("from_cache", &self.from_cache)
             .field("outcome", &self.outcome)
             .finish()
     }
+}
+
+async fn spawn_blocking_traced<F, R>(work: F) -> std::result::Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, move || {
+            let result = {
+                let _entered = span.enter();
+                work()
+            };
+            drop(span);
+            result
+        })
+    })
+    .await
 }
 
 pub struct PdfTranslator {
@@ -160,8 +246,6 @@ impl PdfTranslator {
         Self::from_parts(translator, cache, config, font_registry)
     }
 
-    /// Create a translator sharing an existing pooled HTTP client, cache, and
-    /// startup font registry.
     pub fn with_client_cache_and_registry(
         client: reqwest::Client,
         config: AppConfig,
@@ -170,6 +254,17 @@ impl PdfTranslator {
     ) -> Result<Self> {
         let config = config.normalized();
         let translator = create_translator_with_client(&config.translator, client)?;
+        Self::from_parts(translator, cache, config, font_registry)
+    }
+
+    pub fn with_pooled_client_cache_and_registry(
+        client: &PooledHttpClient,
+        config: AppConfig,
+        cache: TranslationCache,
+        font_registry: FontRegistry,
+    ) -> Result<Self> {
+        let config = config.normalized();
+        let translator = create_translator_with_pooled_client(&config.translator, client)?;
         Self::from_parts(translator, cache, config, font_registry)
     }
 
@@ -194,16 +289,8 @@ impl PdfTranslator {
         doc: &PdfDocument,
         page: PageIndex,
     ) -> Result<TranslatedPage> {
-        self.translate_page_impl(doc, page, false, None).await
-    }
-
-    pub async fn translate_page_force(
-        &self,
-        doc: &PdfDocument,
-        page: PageIndex,
-        force: bool,
-    ) -> Result<TranslatedPage> {
-        self.translate_page_impl(doc, page, force, None).await
+        self.translate_page_with_mode(doc, page, TranslateMode::Cached)
+            .await
     }
 
     pub async fn translate_page_prefetch(
@@ -211,34 +298,76 @@ impl PdfTranslator {
         doc: &PdfDocument,
         page: PageIndex,
     ) -> Result<TranslatedPage> {
-        self.translate_page_impl(doc, page, false, Some("(prefetch)"))
+        self.translate_page_with_mode(doc, page, TranslateMode::Prefetch)
             .await
+    }
+
+    pub async fn translate_page_with_mode(
+        &self,
+        doc: &PdfDocument,
+        page_index: PageIndex,
+        mode: TranslateMode,
+    ) -> Result<TranslatedPage> {
+        let page_num = page_index.as_usize();
+        let page_span = info_span!(
+            "translate_page",
+            page = page_num,
+            mode = mode.as_str(),
+            blocks = tracing::field::Empty,
+            from_cache = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+            error = tracing::field::Empty,
+        );
+
+        async move {
+            let started = Instant::now();
+            let result = self.translate_page_impl(doc, page_index, mode).await;
+            let current = tracing::Span::current();
+            current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+            match &result {
+                Ok(translated) => {
+                    current.record("from_cache", translated.from_cache());
+                    current.record(
+                        "outcome",
+                        match translated.outcome {
+                            PageOutcome::Translated { .. } => "translated",
+                            PageOutcome::FallbackOriginal => "fallback_original",
+                        },
+                    );
+                }
+                Err(err) => {
+                    current.record("error", tracing::field::display(err));
+                }
+            }
+            result
+        }
+        .instrument(page_span)
+        .await
     }
 
     async fn translate_page_impl(
         &self,
         doc: &PdfDocument,
         page_index: PageIndex,
-        force: bool,
-        label: Option<&str>,
+        mode: TranslateMode,
     ) -> Result<TranslatedPage> {
+        let force = mode.bypass_cache();
         let page_num = page_index.as_usize();
         let page_index = doc.page_index(page_num)?;
 
         let extraction_doc = doc.clone();
-        let extraction_span = tracing::Span::current();
-        let extraction_dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let blocks = tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&extraction_dispatch, || {
-                let _entered = extraction_span.enter();
-                let extractor = pdf::TextExtractor::new(&extraction_doc);
-                extractor.extract_page_blocks(page_index)
-            })
+        let blocks = spawn_blocking_traced(move || {
+            let extractor = pdf::TextExtractor::new(&extraction_doc);
+            extractor.extract_page_blocks(page_index)
         })
         .await
-        .map_err(|_| Error::PdfTextExtraction {
-            page: page_num,
-            reason: "text extraction worker failed".to_string(),
+        .map_err(|join_error| {
+            error!(page = page_num, error = %join_error, "text extraction worker failed");
+            Error::PdfTextExtraction {
+                page: page_num,
+                reason: "text extraction worker failed".to_string(),
+            }
         })??;
 
         let text_len = blocks
@@ -287,188 +416,227 @@ impl PdfTranslator {
 
         if !force && let Some(cached) = self.cache.get(&cache_key).await {
             debug!("Cache hit for page {}", page_num);
-            return Ok(TranslatedPage {
-                page: page_index,
-                pdf_bytes: cached.to_vec(),
-                from_cache: true,
-                outcome: PageOutcome::Translated,
-            });
+            return Ok(TranslatedPage::translated(
+                page_index,
+                cached.to_vec(),
+                TranslationSource::Cached,
+            ));
         }
 
         info!(
-            "Translating page {} with {}{}{}",
+            "Translating page {} with {}{}",
             page_num,
             self.translator.name(),
-            if force { " (forced)" } else { "" },
-            label.unwrap_or("")
+            mode.log_suffix()
         );
 
-        // Translate non-empty blocks concurrently with bounded parallelism while
-        // preserving deterministic source block order for layout & collision.
+        // Preserve deterministic source block order for layout & collision while
+        // translating blocks concurrently.
         let indexed_blocks: Vec<(usize, pdf::TextBlock)> = blocks
             .into_iter()
             .filter(|block| !block.text.trim().is_empty())
             .enumerate()
             .collect();
 
-        let translator = Arc::clone(&self.translator);
-        let cache = self.cache.clone();
-        let source_lang = self.config.source_lang.clone();
-        let target_lang = self.config.target_lang.clone();
         let block_count = indexed_blocks.len();
-        let mut translation_stream = stream::iter(indexed_blocks)
-            .map(|(index, block)| {
-                let translator = Arc::clone(&translator);
-                let cache = cache.clone();
-                let source_lang = source_lang.clone();
-                let target_lang = target_lang.clone();
-                let block_key = BlockTranslationKey::new(
-                    &block.text,
-                    &source_lang,
-                    &target_lang,
-                    &translator_identity,
-                );
-                async move {
-                    if !force && let Some(cached_text) = cache.get_block(&block_key).await {
-                        return Ok::<_, Error>((index, block_key, cached_text, block, false));
-                    }
+        tracing::Span::current().record("blocks", block_count);
 
-                    let translated = translator
-                        .translate(&block.text, &source_lang, &target_lang)
-                        .await?;
-                    if translated.trim().is_empty() {
-                        return Err(Error::TranslationInvalidResponse(
-                            "Translator returned an empty block translation".to_string(),
+        let blocks_span = info_span!(
+            "translate_blocks",
+            page = page_num,
+            blocks = block_count,
+            newly_translated = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+            error = tracing::field::Empty,
+        );
+
+        let translate_blocks_fut = async {
+            let blocks_started = Instant::now();
+            let translator = Arc::clone(&self.translator);
+            let cache = self.cache.clone();
+            let source_lang = self.config.source_lang.clone();
+            let target_lang = self.config.target_lang.clone();
+
+            let mut translation_stream = stream::iter(indexed_blocks)
+                .map(|(index, block)| {
+                    let translator = Arc::clone(&translator);
+                    let cache = cache.clone();
+                    let source_lang = source_lang.clone();
+                    let target_lang = target_lang.clone();
+                    let block_key = BlockTranslationKey::new(
+                        &block.text,
+                        &source_lang,
+                        &target_lang,
+                        &translator_identity,
+                    );
+                    async move {
+                        if !force && let Some(cached_text) = cache.get_block(&block_key).await {
+                            return Ok::<_, Error>((index, block_key, cached_text, block, false));
+                        }
+
+                        let translated = translator
+                            .translate(&block.text, &source_lang, &target_lang)
+                            .await?;
+                        if translated.trim().is_empty() {
+                            return Err(Error::TranslationInvalidResponse(
+                                "Translator returned an empty block translation".to_string(),
+                            ));
+                        }
+                        Ok::<_, Error>((index, block_key, translated, block, true))
+                    }
+                })
+                .buffer_unordered(MAX_CONCURRENT_BLOCK_TRANSLATIONS);
+
+            let mut translated_overlays: Vec<(usize, pdf::overlay::TranslationOverlay)> =
+                Vec::with_capacity(block_count);
+            let mut newly_translated_blocks: Vec<(BlockTranslationKey, String)> = Vec::new();
+
+            while let Some(item) = translation_stream.next().await {
+                match item {
+                    Ok((index, block_key, translated, block, newly_translated)) => {
+                        if newly_translated {
+                            newly_translated_blocks.push((block_key, translated.clone()));
+                        }
+                        translated_overlays.push((
+                            index,
+                            pdf::overlay::TranslationOverlay {
+                                bbox: block.bbox,
+                                translated,
+                                font_size: block.font_size,
+                                alignment: block.alignment,
+                                source_line_bboxes: block.line_bboxes,
+                                source_line_structure: block.line_structure,
+                            },
                         ));
                     }
-                    Ok::<_, Error>((index, block_key, translated, block, true))
-                }
-            })
-            .buffer_unordered(MAX_CONCURRENT_BLOCK_TRANSLATIONS);
-
-        let mut translated_overlays: Vec<(usize, pdf::overlay::TranslationOverlay)> =
-            Vec::with_capacity(block_count);
-        let mut newly_translated_blocks: Vec<(BlockTranslationKey, String)> = Vec::new();
-
-        while let Some(item) = translation_stream.next().await {
-            match item {
-                Ok((index, block_key, translated, block, newly_translated)) => {
-                    if newly_translated {
-                        newly_translated_blocks.push((block_key, translated.clone()));
+                    Err(err) => {
+                        // Persist completed block translations so retries avoid duplicate LLM calls.
+                        drop(translation_stream);
+                        self.cache
+                            .insert_blocks_batch(&newly_translated_blocks)
+                            .await;
+                        let current = tracing::Span::current();
+                        current.record("newly_translated", newly_translated_blocks.len());
+                        current.record(
+                            "duration_ms",
+                            blocks_started.elapsed().as_secs_f64() * 1_000.0,
+                        );
+                        current.record("error", tracing::field::display(&err));
+                        return Err(err);
                     }
-                    translated_overlays.push((
-                        index,
-                        pdf::overlay::TranslationOverlay {
-                            bbox: block.bbox,
-                            translated,
-                            font_size: block.font_size,
-                            alignment: block.alignment,
-                            source_line_bboxes: block.line_bboxes,
-                            source_line_structure: block.line_structure,
-                        },
-                    ));
-                }
-                Err(error) => {
-                    // Stop scheduling remaining blocks, but persist completed
-                    // block translations so retries avoid duplicate LLM calls.
-                    drop(translation_stream);
-                    self.cache_translated_blocks(&newly_translated_blocks).await;
-                    return Err(error);
                 }
             }
+            translated_overlays.sort_unstable_by_key(|(index, _)| *index);
+            let overlays: Vec<pdf::overlay::TranslationOverlay> = translated_overlays
+                .into_iter()
+                .map(|(_, overlay)| overlay)
+                .collect();
+            let current = tracing::Span::current();
+            current.record("newly_translated", newly_translated_blocks.len());
+            current.record(
+                "duration_ms",
+                blocks_started.elapsed().as_secs_f64() * 1_000.0,
+            );
+            Ok((overlays, newly_translated_blocks))
         }
-        translated_overlays.sort_unstable_by_key(|(index, _)| *index);
-        let overlays: Vec<pdf::overlay::TranslationOverlay> = translated_overlays
-            .into_iter()
-            .map(|(_, overlay)| overlay)
-            .collect();
+        .instrument(blocks_span);
+
+        let background_fut = async {
+            if block_count == 0 {
+                return None;
+            }
+            let bg_doc = doc.clone();
+            match spawn_blocking_traced(move || {
+                pdf::PageBackground::render_from_doc(&bg_doc, page_index)
+            })
+            .await
+            {
+                Ok(Ok(bg)) => Some(bg),
+                Ok(Err(err)) => {
+                    warn!(
+                        page = page_num,
+                        error = %err,
+                        "Background sampling failed; falling back to white overlay covers"
+                    );
+                    None
+                }
+                Err(join_error) => {
+                    error!(
+                        page = page_num,
+                        error = %join_error,
+                        "Background sampling worker failed; falling back to white overlay covers"
+                    );
+                    None
+                }
+            }
+        };
+
+        let (translate_result, background) = tokio::join!(translate_blocks_fut, background_fut);
+        let (overlays, newly_translated_blocks) = translate_result?;
 
         let overlay_options = OverlayOptions {
             text_color: self.config.text_color,
             language: Some(self.config.target_lang.as_str().to_string()),
             ..Default::default()
         };
-        let pdf_data = doc.bytes_arc();
-        let overlay_pdf_data = Arc::clone(&pdf_data);
+        let overlay_doc = doc.clone();
         let font_registry = self.font_registry.clone();
-        let overlay_span = tracing::Span::current();
-        let overlay_dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let overlay_result = tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&overlay_dispatch, || {
-                let _entered = overlay_span.enter();
-                let overlay = PdfOverlay::from_registry(overlay_options, &font_registry);
-                overlay.apply_overlays(overlay_pdf_data.as_slice(), page_index, &overlays)
-            })
+        let overlay_result = spawn_blocking_traced(move || {
+            let overlay = PdfOverlay::from_registry(overlay_options, &font_registry);
+            overlay.apply_overlays_for_document_with_background(
+                &overlay_doc,
+                page_index,
+                &overlays,
+                background.as_ref(),
+            )
         })
         .await;
 
         match overlay_result {
             Ok(Ok(pdf_bytes)) => {
                 tokio::join!(
-                    self.cache_translated_blocks(&newly_translated_blocks),
+                    self.cache.insert_blocks_batch(&newly_translated_blocks),
                     self.cache.insert(&cache_key, pdf_bytes.clone()),
                 );
-                Ok(TranslatedPage {
-                    page: page_index,
+                Ok(TranslatedPage::translated(
+                    page_index,
                     pdf_bytes,
-                    from_cache: false,
-                    outcome: PageOutcome::Translated,
-                })
+                    TranslationSource::Fresh,
+                ))
             }
-            Ok(Err(error)) => {
-                // Fall back to the single requested original page (never the
-                // full multi-page source PDF) and never poison L1 or L2 caches.
+            Ok(Err(err)) => {
+                // Fall back to the single requested original page without poisoning L1 or L2 caches.
                 warn!(
                     "Page {} overlay failed ({}); falling back to untranslated single page",
-                    page_num, error
+                    page_num, err
                 );
-                let fallback_bytes = Self::extract_fallback_page(pdf_data, page_index).await?;
-                Ok(TranslatedPage {
-                    page: page_index,
-                    pdf_bytes: fallback_bytes,
-                    from_cache: false,
-                    outcome: PageOutcome::FallbackOriginal,
-                })
+                let fallback_bytes = Self::extract_fallback_page(doc.clone(), page_index).await?;
+                Ok(TranslatedPage::fallback(page_index, fallback_bytes))
             }
             Err(join_error) => {
-                warn!(
-                    "Page {} overlay worker failed ({}); falling back to untranslated single page",
-                    page_num, join_error
+                error!(
+                    page = page_num,
+                    error = %join_error,
+                    "Page overlay worker panicked or was cancelled"
                 );
-                let fallback_bytes = Self::extract_fallback_page(pdf_data, page_index).await?;
-                Ok(TranslatedPage {
-                    page: page_index,
-                    pdf_bytes: fallback_bytes,
-                    from_cache: false,
-                    outcome: PageOutcome::FallbackOriginal,
-                })
+                Err(Error::PdfOverlay(format!(
+                    "overlay worker failed: {join_error}"
+                )))
             }
         }
     }
 
-    async fn cache_translated_blocks(&self, blocks: &[(BlockTranslationKey, String)]) {
-        if blocks.is_empty() {
-            return;
-        }
-        stream::iter(blocks)
-            .for_each_concurrent(MAX_CONCURRENT_BLOCK_TRANSLATIONS, |(key, text)| {
-                let cache = self.cache.clone();
-                async move {
-                    cache.insert_block(key, text).await;
-                }
-            })
-            .await;
-    }
-
-    async fn extract_fallback_page(
-        pdf_data: Arc<Vec<u8>>,
-        page_index: PageIndex,
-    ) -> Result<Vec<u8>> {
-        tokio::task::spawn_blocking(move || {
-            pdf::overlay::extract_single_page_pdf(pdf_data.as_slice(), page_index)
+    async fn extract_fallback_page(doc: PdfDocument, page_index: PageIndex) -> Result<Vec<u8>> {
+        spawn_blocking_traced(move || {
+            pdf::overlay::extract_single_page_from_document(&doc, page_index)
         })
         .await
-        .map_err(|_| {
+        .map_err(|join_error| {
+            error!(
+                page = page_index.as_usize(),
+                error = %join_error,
+                "fallback single-page extraction worker failed"
+            );
             Error::PdfOverlay("fallback single-page extraction worker failed".to_string())
         })?
     }
@@ -478,13 +646,11 @@ impl PdfTranslator {
     }
 }
 
-/// Render a PDF page as PNG.
 pub fn render_page(doc: &PdfDocument, page: PageIndex, scale: f32) -> Result<Vec<u8>> {
     let renderer = PageRenderer::with_scale(doc, scale);
     renderer.render_page_png(page)
 }
 
-/// Render a PDF page as lossy WebP (quality 85).
 #[cfg(feature = "webp")]
 pub fn render_page_webp(doc: &PdfDocument, page: PageIndex, scale: f32) -> Result<Vec<u8>> {
     let renderer = PageRenderer::with_scale(doc, scale);

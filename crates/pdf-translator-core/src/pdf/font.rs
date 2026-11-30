@@ -1,17 +1,14 @@
-//! Embedded OpenType fonts, cached HarfRust shaping tables, and shaped-glyph
-//! PDF CID encodings.
-
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::fs::File;
-use std::io::Read;
-use std::sync::{Arc, LazyLock};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use harfrust::{
     BufferClusterLevel, Direction, Language, Script as OpenTypeScript, ShapeOptions, Shaper,
     ShaperData, UnicodeBuffer,
 };
-use lopdf::{Document, Object, ObjectId, Stream};
 use sha2::{Digest, Sha256};
 use skrifa::{
     MetadataProvider,
@@ -22,7 +19,9 @@ use skrifa::{
 };
 use unicode_script::Script;
 
-use super::subset::{SubsetFont, SubsetOutcome, SubsetTag, subset_truetype_font};
+use super::layout::GlyphUnicode;
+use super::subset::{SubsetFont, SubsetOutcome, SubsetTag, subset_truetype_font_with_cmap};
+use super::writer::{PdfDict, PdfDoc, PdfStream, PdfVal, flate_compress};
 use crate::config::{FontPackConfig, FontPackKind};
 use crate::error::{Error, Result};
 
@@ -49,6 +48,18 @@ pub(super) enum FontId {
     User(u8),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScriptResolution {
+    Explicit,
+    Inherited,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontOrigin {
+    Bundled,
+    UserPack,
+}
+
 #[derive(Debug, Clone)]
 enum FontBytes {
     Bundled(&'static [u8]),
@@ -71,12 +82,11 @@ pub struct FontCollection {
     render_identity: Option<[u8; 32]>,
 }
 
-/// Per-page shaping context caching parsed `FontRef`s and built HarfRust
-/// `Shaper`s across all layout/wrapping probes.
 pub(super) struct ShapingSession<'a> {
     fonts: &'a FontCollection,
-    faces: Vec<FontRef<'a>>,
-    shapers: Vec<Shaper<'a>>,
+    faces: Vec<Option<FontRef<'a>>>,
+    shapers: Vec<Option<Shaper<'a>>>,
+    buffer: Option<UnicodeBuffer>,
 }
 
 impl<'a> ShapingSession<'a> {
@@ -84,21 +94,51 @@ impl<'a> ShapingSession<'a> {
         self.fonts.face(id)
     }
 
+    fn ensure_face(&mut self, idx: usize) -> Result<&FontRef<'a>> {
+        if self.faces[idx].is_none() {
+            let parsed = FontRef::new(self.fonts.faces[idx].bytes.as_slice()).map_err(|error| {
+                Error::PdfOverlay(format!("failed to parse validated font: {error}"))
+            })?;
+            self.faces[idx] = Some(parsed);
+        }
+        self.faces[idx]
+            .as_ref()
+            .ok_or_else(|| Error::PdfOverlay("font face missing after initialization".to_string()))
+    }
+
+    fn ensure_shaper(&mut self, idx: usize) -> Result<()> {
+        if self.shapers[idx].is_none() {
+            let face = self.ensure_face(idx)?.clone();
+            let shaper = self.fonts.faces[idx].shaper_data.shaper(&face).build();
+            self.shapers[idx] = Some(shaper);
+        }
+        Ok(())
+    }
+
     pub(super) fn select_font(
-        &self,
+        &mut self,
         text: &str,
         script: Script,
-        explicit_script: bool,
+        resolution: ScriptResolution,
     ) -> Result<FontId> {
-        let all = self.fonts.faces.iter().enumerate();
-        let matching_script = all.clone().filter(|(_, font)| font.supports_script(script));
-        let common_fallback =
-            all.filter(|(_, font)| !explicit_script && !font.supports_script(script));
-        if let Some((_, font)) = matching_script
-            .chain(common_fallback)
-            .find(|&(idx, font)| font.covers_with_face(text, &self.faces[idx]))
-        {
-            return Ok(font.id);
+        let count = self.fonts.faces.len();
+        for idx in 0..count {
+            if !self.fonts.faces[idx].supports_script(script) {
+                continue;
+            }
+            if self.covers_at(idx, text)? {
+                return Ok(self.fonts.faces[idx].id);
+            }
+        }
+        if resolution == ScriptResolution::Inherited {
+            for idx in 0..count {
+                if self.fonts.faces[idx].supports_script(script) {
+                    continue;
+                }
+                if self.covers_at(idx, text)? {
+                    return Ok(self.fonts.faces[idx].id);
+                }
+            }
         }
 
         let codepoints = text
@@ -112,43 +152,209 @@ impl<'a> ShapingSession<'a> {
         )))
     }
 
-    pub(super) fn shape(
-        &self,
-        id: FontId,
-        text: &str,
-        rtl: bool,
-        script: Script,
-        language: Option<&str>,
-    ) -> Result<Vec<RawGlyph>> {
-        let idx = FontCollection::face_index(id);
-        self.fonts.faces[idx].shape_with_shaper(&self.shapers[idx], text, rtl, script, language)
+    fn covers_at(&mut self, idx: usize, text: &str) -> Result<bool> {
+        let font = &self.fonts.faces[idx];
+        if text.is_ascii() {
+            return Ok(text
+                .bytes()
+                .all(|byte| (font.ascii_coverage >> byte) & 1 != 0));
+        }
+        let fonts = self.fonts;
+        let face = self.ensure_face(idx)?;
+        Ok(fonts.faces[idx].covers_with_face(text, face))
     }
 
-    pub(super) fn measure_advance(
-        &self,
+    pub(super) fn shape_prepared(
+        &mut self,
         id: FontId,
         text: &str,
         rtl: bool,
-        script: Script,
-        language: Option<&str>,
+        ot_script: OpenTypeScript,
+        ot_lang: Option<&Language>,
+    ) -> Result<Vec<RawGlyph>> {
+        let idx = FontCollection::face_index(id);
+        self.ensure_shaper(idx)?;
+        let buffer = self.prepare_buffer(text, rtl, ot_script, ot_lang);
+        let shaper = self.shapers[idx]
+            .as_ref()
+            .ok_or_else(|| Error::PdfOverlay("shaper missing after initialization".to_string()))?;
+        let glyph_buffer = shaper.shape(buffer, ShapeOptions::default());
+        let font = &self.fonts.faces[idx];
+        let result = extract_raw_glyphs(font, text, &glyph_buffer);
+        self.buffer = Some(glyph_buffer.clear());
+        result
+    }
+
+    pub(super) fn measure_advance_prepared(
+        &mut self,
+        id: FontId,
+        text: &str,
+        rtl: bool,
+        ot_script: OpenTypeScript,
+        ot_lang: Option<&Language>,
     ) -> Result<i32> {
         let idx = FontCollection::face_index(id);
-        self.fonts.faces[idx].measure_advance_with_shaper(
-            &self.shapers[idx],
-            text,
-            rtl,
-            script,
-            language,
-        )
+        self.ensure_shaper(idx)?;
+        let buffer = self.prepare_buffer(text, rtl, ot_script, ot_lang);
+        let shaper = self.shapers[idx]
+            .as_ref()
+            .ok_or_else(|| Error::PdfOverlay("shaper missing after initialization".to_string()))?;
+        let glyph_buffer = shaper.shape(buffer, ShapeOptions::default());
+        let font = &self.fonts.faces[idx];
+        let result = sum_glyph_advances(font, text, &glyph_buffer);
+        self.buffer = Some(glyph_buffer.clear());
+        result
     }
+
+    pub(super) fn shape_run_cluster_advances(
+        &mut self,
+        id: FontId,
+        text: &str,
+        rtl: bool,
+        ot_script: OpenTypeScript,
+        ot_lang: Option<&Language>,
+        out: &mut Vec<(usize, i32)>,
+    ) -> Result<()> {
+        let idx = FontCollection::face_index(id);
+        self.ensure_shaper(idx)?;
+        let buffer = self.prepare_buffer(text, rtl, ot_script, ot_lang);
+        let shaper = self.shapers[idx]
+            .as_ref()
+            .ok_or_else(|| Error::PdfOverlay("shaper missing after initialization".to_string()))?;
+        let glyph_buffer = shaper.shape(buffer, ShapeOptions::default());
+        let font = &self.fonts.faces[idx];
+        out.clear();
+        out.reserve(glyph_buffer.len());
+        let mut status = Ok(());
+        for (info, position) in glyph_buffer
+            .glyph_infos()
+            .iter()
+            .zip(glyph_buffer.glyph_positions())
+        {
+            if info.glyph_id == 0 || u16::try_from(info.glyph_id).is_err() {
+                status = Err(Error::PdfOverlay(format!(
+                    "font {} shaped missing or out-of-range glyph for {text:?}",
+                    font.postscript_name
+                )));
+                break;
+            }
+            let Ok(cluster) = usize::try_from(info.cluster) else {
+                status = Err(Error::PdfOverlay(
+                    "shaper cluster index overflow".to_string(),
+                ));
+                break;
+            };
+            out.push((cluster, position.x_advance));
+        }
+        self.buffer = Some(glyph_buffer.clear());
+        status
+    }
+
+    fn prepare_buffer(
+        &mut self,
+        text: &str,
+        rtl: bool,
+        ot_script: OpenTypeScript,
+        ot_lang: Option<&Language>,
+    ) -> UnicodeBuffer {
+        let mut buffer = self.buffer.take().unwrap_or_default();
+        buffer.push_str(text);
+        buffer.set_direction(if rtl {
+            Direction::RightToLeft
+        } else {
+            Direction::LeftToRight
+        });
+        buffer.set_script(ot_script);
+        if let Some(lang) = ot_lang {
+            buffer.set_language(lang.clone());
+        }
+        buffer.set_cluster_level(BufferClusterLevel::MonotoneGraphemes);
+        buffer
+    }
+}
+
+pub(super) fn parse_open_type_script(script: Script) -> Result<OpenTypeScript> {
+    script
+        .short_name()
+        .parse::<OpenTypeScript>()
+        .map_err(|error| Error::PdfOverlay(format!("invalid shaping script: {error}")))
+}
+
+pub(super) fn parse_language(language: Option<&str>) -> Option<Language> {
+    language.and_then(|value| value.parse::<Language>().ok())
+}
+
+fn extract_raw_glyphs(
+    font: &EmbeddedFont,
+    text: &str,
+    glyph_buffer: &harfrust::GlyphBuffer,
+) -> Result<Vec<RawGlyph>> {
+    glyph_buffer
+        .glyph_infos()
+        .iter()
+        .zip(glyph_buffer.glyph_positions())
+        .map(|(info, position)| {
+            let gid = u16::try_from(info.glyph_id).map_err(|_| {
+                Error::PdfOverlay(format!(
+                    "font {} returned out-of-range glyph {}",
+                    font.postscript_name, info.glyph_id
+                ))
+            })?;
+            if gid == 0 {
+                return Err(Error::PdfOverlay(format!(
+                    "font {} shaped missing glyph for {text:?}",
+                    font.postscript_name
+                )));
+            }
+            Ok(RawGlyph {
+                gid,
+                cluster: usize::try_from(info.cluster)
+                    .map_err(|_| Error::PdfOverlay("shaper cluster index overflow".to_string()))?,
+                x_advance: position.x_advance,
+                y_advance: position.y_advance,
+                x_offset: position.x_offset,
+                y_offset: position.y_offset,
+            })
+        })
+        .collect()
+}
+
+fn sum_glyph_advances(
+    font: &EmbeddedFont,
+    text: &str,
+    glyph_buffer: &harfrust::GlyphBuffer,
+) -> Result<i32> {
+    let mut total_advance = 0_i32;
+    for (info, position) in glyph_buffer
+        .glyph_infos()
+        .iter()
+        .zip(glyph_buffer.glyph_positions())
+    {
+        let gid = u16::try_from(info.glyph_id).map_err(|_| {
+            Error::PdfOverlay(format!(
+                "font {} returned out-of-range glyph {}",
+                font.postscript_name, info.glyph_id
+            ))
+        })?;
+        if gid == 0 {
+            return Err(Error::PdfOverlay(format!(
+                "font {} shaped missing glyph for {text:?}",
+                font.postscript_name
+            )));
+        }
+        total_advance += position.x_advance;
+    }
+    Ok(total_advance)
+}
+
+enum EncodedFontStream {
+    FlateCompressed(Arc<[u8]>),
+    Raw(Arc<[u8]>),
 }
 
 enum FontEmbeddingMode {
     Subsettable,
-    FullOnly {
-        compressed_stream: Arc<[u8]>,
-        stream_is_compressed: bool,
-    },
+    FullOnly(EncodedFontStream),
 }
 
 pub(super) struct EmbeddedFont {
@@ -161,6 +367,7 @@ pub(super) struct EmbeddedFont {
     capital_height: i16,
     num_glyphs: u16,
     hmtx_advances: Vec<u16>,
+    gid_to_codepoints: OnceLock<Vec<(u16, u32)>>,
     ascii_coverage: u128,
     mapping_index: MappingIndex,
     shaper_data: ShaperData,
@@ -197,22 +404,33 @@ pub(super) struct RawGlyph {
     pub y_offset: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct GlyphKey {
-    gid: u16,
-    unicode: Option<String>,
+#[derive(Debug)]
+enum CidSlot {
+    Single { unicode: Option<Box<str>>, cid: u16 },
+    Multi(Vec<(Option<Box<str>>, u16)>),
+}
+
+impl CidSlot {
+    fn find(&self, unicode: Option<&str>) -> Option<u16> {
+        match self {
+            Self::Single { unicode: slot, cid } => (slot.as_deref() == unicode).then_some(*cid),
+            Self::Multi(entries) => entries
+                .iter()
+                .find_map(|(slot, cid)| (slot.as_deref() == unicode).then_some(*cid)),
+        }
+    }
 }
 
 #[derive(Debug)]
 struct EncodedGlyph {
     cid: u16,
     gid: u16,
-    unicode: Option<String>,
+    unicode: Option<Box<str>>,
 }
 
 #[derive(Debug)]
 pub(super) struct FontEncoding {
-    by_glyph: BTreeMap<GlyphKey, u16>,
+    by_gid: HashMap<u16, CidSlot>,
     glyphs: Vec<EncodedGlyph>,
 }
 
@@ -252,14 +470,33 @@ impl FontPackKind {
     }
 }
 
+#[cfg(unix)]
+fn open_font_no_follow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_font_no_follow(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).open(path)
+}
+
 fn read_user_font(config: &FontPackConfig, total: &mut u64) -> Result<Arc<[u8]>> {
     let label = config.kind.spec().family_name;
-    let file = File::open(&config.path)
+    let file = open_font_no_follow(&config.path)
         .map_err(|error| Error::ConfigLoad(format!("cannot open {label} font pack: {error}")))?;
-    let declared = file
+    let metadata = file
         .metadata()
-        .map_err(|error| Error::ConfigLoad(format!("cannot inspect {label} font pack: {error}")))?
-        .len();
+        .map_err(|error| Error::ConfigLoad(format!("cannot inspect {label} font pack: {error}")))?;
+    if !metadata.is_file() {
+        return Err(Error::ConfigLoad(format!(
+            "{label} font pack path is not a regular file"
+        )));
+    }
+    let declared = metadata.len();
     if declared > MAX_FONT_FILE_BYTES {
         return Err(Error::ConfigLoad(format!(
             "{label} font pack exceeds the {} MiB per-file limit",
@@ -303,7 +540,7 @@ impl FontCollection {
                     Script::Cyrillic,
                     Script::Common,
                 ],
-                false,
+                FontOrigin::Bundled,
             )?,
             EmbeddedFont::new(
                 FontId::Arabic,
@@ -312,7 +549,7 @@ impl FontCollection {
                 "Noto Naskh Arabic".to_string(),
                 "FTransArabic".to_string(),
                 vec![Script::Arabic, Script::Common],
-                false,
+                FontOrigin::Bundled,
             )?,
             EmbeddedFont::new(
                 FontId::Hebrew,
@@ -321,7 +558,7 @@ impl FontCollection {
                 "Noto Sans Hebrew".to_string(),
                 "FTransHebrew".to_string(),
                 vec![Script::Hebrew, Script::Common],
-                false,
+                FontOrigin::Bundled,
             )?,
             EmbeddedFont::new(
                 FontId::Symbols,
@@ -330,7 +567,7 @@ impl FontCollection {
                 "Noto Sans Symbols 2".to_string(),
                 "FTransSymbols".to_string(),
                 vec![Script::Common],
-                false,
+                FontOrigin::Bundled,
             )?,
         ];
         let mut advertised_languages = BTreeSet::new();
@@ -364,7 +601,7 @@ impl FontCollection {
                 spec.family_name.to_string(),
                 format!("FTransPack{user_index}_{suffix}"),
                 vec![spec.script],
-                true,
+                FontOrigin::UserPack,
             )?;
             if !font.covers(spec.coverage_probe) {
                 return Err(Error::ConfigLoad(format!(
@@ -420,22 +657,14 @@ impl FontCollection {
         }
     }
 
-    pub(super) fn shaping_session(&self) -> Result<ShapingSession<'_>> {
-        let mut faces = Vec::with_capacity(self.faces.len());
-        let mut shapers = Vec::with_capacity(self.faces.len());
-        for font in &self.faces {
-            let face = FontRef::new(font.bytes.as_slice()).map_err(|error| {
-                Error::PdfOverlay(format!("failed to parse validated font: {error}"))
-            })?;
-            let shaper = font.shaper_data.shaper(&face).build();
-            faces.push(face);
-            shapers.push(shaper);
-        }
-        Ok(ShapingSession {
+    pub(super) fn shaping_session(&self) -> ShapingSession<'_> {
+        let count = self.faces.len();
+        ShapingSession {
             fonts: self,
-            faces,
-            shapers,
-        })
+            faces: vec![None; count],
+            shapers: (0..count).map(|_| None).collect(),
+            buffer: Some(UnicodeBuffer::new()),
+        }
     }
 
     pub(super) fn resource_name(&self, id: FontId) -> &str {
@@ -444,14 +673,11 @@ impl FontCollection {
 
     pub(super) fn encodings_for<'a, I>(glyphs: I) -> Result<BTreeMap<FontId, FontEncoding>>
     where
-        I: IntoIterator<Item = (FontId, u16, Option<&'a str>)>,
+        I: IntoIterator<Item = (FontId, u16, &'a GlyphUnicode)>,
     {
-        let mut grouped: BTreeMap<FontId, BTreeSet<GlyphKey>> = BTreeMap::new();
+        let mut grouped: BTreeMap<FontId, BTreeSet<(u16, &'a GlyphUnicode)>> = BTreeMap::new();
         for (font_id, gid, unicode) in glyphs {
-            grouped.entry(font_id).or_default().insert(GlyphKey {
-                gid,
-                unicode: unicode.map(ToOwned::to_owned),
-            });
+            grouped.entry(font_id).or_default().insert((gid, unicode));
         }
         grouped
             .into_iter()
@@ -461,20 +687,49 @@ impl FontCollection {
                         "font {font_id:?} uses too many shaped CIDs"
                     )));
                 }
-                let mut by_glyph = BTreeMap::new();
-                let mut glyphs = Vec::with_capacity(keys.len());
-                for (index, key) in keys.into_iter().enumerate() {
+                let mut by_gid: HashMap<u16, CidSlot> = HashMap::with_capacity(keys.len());
+                let mut encoded_glyphs = Vec::with_capacity(keys.len());
+                for (index, (gid, unicode)) in keys.into_iter().enumerate() {
                     let cid = u16::try_from(index + 1).map_err(|_| {
                         Error::PdfOverlay("too many shaped glyphs for a PDF CID font".to_string())
                     })?;
-                    by_glyph.insert(key.clone(), cid);
-                    glyphs.push(EncodedGlyph {
+                    let unicode_box = unicode.to_boxed_str();
+                    let unicode_for_slot = unicode_box.clone();
+                    by_gid
+                        .entry(gid)
+                        .and_modify(|slot| match slot {
+                            CidSlot::Single {
+                                unicode: existing,
+                                cid: existing_cid,
+                            } => {
+                                let prev = existing.take();
+                                let prev_cid = *existing_cid;
+                                *slot = CidSlot::Multi(vec![
+                                    (prev, prev_cid),
+                                    (unicode_for_slot.clone(), cid),
+                                ]);
+                            }
+                            CidSlot::Multi(entries) => {
+                                entries.push((unicode_for_slot.clone(), cid));
+                            }
+                        })
+                        .or_insert(CidSlot::Single {
+                            unicode: unicode_for_slot,
+                            cid,
+                        });
+                    encoded_glyphs.push(EncodedGlyph {
                         cid,
-                        gid: key.gid,
-                        unicode: key.unicode,
+                        gid,
+                        unicode: unicode_box,
                     });
                 }
-                Ok((font_id, FontEncoding { by_glyph, glyphs }))
+                Ok((
+                    font_id,
+                    FontEncoding {
+                        by_gid,
+                        glyphs: encoded_glyphs,
+                    },
+                ))
             })
             .collect()
     }
@@ -493,8 +748,8 @@ impl FontCollection {
 
     pub(super) fn embed_encodings(
         &self,
-        doc: &mut Document,
-        page_id: ObjectId,
+        doc: &mut PdfDoc,
+        page_id: u32,
         encodings: &BTreeMap<FontId, FontEncoding>,
     ) -> Result<()> {
         for (font_id, encoding) in encodings {
@@ -505,12 +760,11 @@ impl FontCollection {
     }
 }
 
-fn invalid_font(user: bool, message: impl Into<String>) -> Error {
+fn invalid_font(origin: FontOrigin, message: impl Into<String>) -> Error {
     let message = message.into();
-    if user {
-        Error::ConfigLoad(format!("invalid optional font pack: {message}"))
-    } else {
-        Error::PdfOverlay(format!("invalid bundled font: {message}"))
+    match origin {
+        FontOrigin::UserPack => Error::ConfigLoad(format!("invalid optional font pack: {message}")),
+        FontOrigin::Bundled => Error::PdfOverlay(format!("invalid bundled font: {message}")),
     }
 }
 
@@ -518,13 +772,11 @@ fn has_table(face: &FontRef<'_>, tag: [u8; 4]) -> bool {
     face.table_data(Tag::new(&tag)).is_some()
 }
 
-fn precompress_font_bytes(raw: &[u8]) -> (Arc<[u8]>, bool) {
-    let mut stream = Stream::new(lopdf::Dictionary::new(), raw.to_vec());
-    if stream.compress().is_ok() && stream.dict.get(b"Filter").is_ok() {
-        (Arc::from(stream.content), true)
-    } else {
-        (Arc::from(raw.to_vec()), false)
-    }
+fn precompress_font_bytes(raw: &[u8]) -> EncodedFontStream {
+    flate_compress(raw).map_or_else(
+        |_| EncodedFontStream::Raw(Arc::from(raw.to_vec())),
+        |compressed| EncodedFontStream::FlateCompressed(Arc::from(compressed)),
+    )
 }
 
 impl EmbeddedFont {
@@ -535,42 +787,42 @@ impl EmbeddedFont {
         family_name: String,
         resource_name: String,
         supported_scripts: Vec<Script>,
-        user: bool,
+        origin: FontOrigin,
     ) -> Result<Self> {
         let raw = bytes.as_slice();
         if raw.len() < 12 {
-            return Err(invalid_font(user, "file is truncated"));
+            return Err(invalid_font(origin, "file is truncated"));
         }
         match &raw[..4] {
             b"\0\x01\0\0" | b"true" => {}
             b"ttcf" => {
                 return Err(invalid_font(
-                    user,
+                    origin,
                     "TrueType/OpenType collections (TTC/OTC) are not supported",
                 ));
             }
             b"OTTO" => {
                 return Err(invalid_font(
-                    user,
+                    origin,
                     "CFF/PostScript outlines are not supported; supply a static TrueType font",
                 ));
             }
             b"wOFF" | b"wOF2" => {
                 return Err(invalid_font(
-                    user,
+                    origin,
                     "compressed web fonts are not supported; supply an unpacked TrueType font",
                 ));
             }
-            _ => return Err(invalid_font(user, "unsupported sfnt signature")),
+            _ => return Err(invalid_font(origin, "unsupported sfnt signature")),
         }
         let face = FontRef::new(raw)
-            .map_err(|error| invalid_font(user, format!("cannot parse sfnt: {error}")))?;
+            .map_err(|error| invalid_font(origin, format!("cannot parse sfnt: {error}")))?;
         for required in [
             b"head", b"hhea", b"maxp", b"hmtx", b"cmap", b"glyf", b"loca",
         ] {
             if !has_table(&face, *required) {
                 return Err(invalid_font(
-                    user,
+                    origin,
                     format!(
                         "required TrueType table {} is missing",
                         String::from_utf8_lossy(required)
@@ -584,7 +836,7 @@ impl EmbeddedFont {
         ] {
             if has_table(&face, *forbidden) {
                 return Err(invalid_font(
-                    user,
+                    origin,
                     format!(
                         "unsupported variable, CFF, or color table {} is present",
                         String::from_utf8_lossy(forbidden)
@@ -592,11 +844,11 @@ impl EmbeddedFont {
                 ));
             }
         }
-        if user {
+        if origin == FontOrigin::UserPack {
             for required in [b"GSUB", b"GPOS"] {
                 if !has_table(&face, *required) {
                     return Err(invalid_font(
-                        true,
+                        origin,
                         format!(
                             "required shaping table {} is missing",
                             String::from_utf8_lossy(required)
@@ -608,10 +860,10 @@ impl EmbeddedFont {
                 .localized_strings(StringId::FAMILY_NAME)
                 .english_or_first()
                 .map(|name| name.to_string())
-                .ok_or_else(|| invalid_font(true, "font family name is missing"))?;
+                .ok_or_else(|| invalid_font(origin, "font family name is missing"))?;
             if actual_family != family_name {
                 return Err(invalid_font(
-                    true,
+                    origin,
                     format!("expected family {family_name:?}, found {actual_family:?}"),
                 ));
             }
@@ -619,79 +871,87 @@ impl EmbeddedFont {
                 .localized_strings(StringId::SUBFAMILY_NAME)
                 .english_or_first()
                 .map(|name| name.to_string())
-                .ok_or_else(|| invalid_font(true, "font subfamily name is missing"))?;
+                .ok_or_else(|| invalid_font(origin, "font subfamily name is missing"))?;
             if subfamily != "Regular" {
                 return Err(invalid_font(
-                    true,
+                    origin,
                     format!("expected static Regular subfamily, found {subfamily:?}"),
                 ));
             }
         }
         let head = face
             .head()
-            .map_err(|error| invalid_font(user, format!("cannot read head metrics: {error}")))?;
+            .map_err(|error| invalid_font(origin, format!("cannot read head metrics: {error}")))?;
         let units_per_em = head.units_per_em();
         if !(16..=16_384).contains(&units_per_em) {
             return Err(invalid_font(
-                user,
+                origin,
                 "unitsPerEm is outside the TrueType range",
             ));
         }
         let bounding_box = [head.x_min(), head.y_min(), head.x_max(), head.y_max()];
         if bounding_box[0] >= bounding_box[2] || bounding_box[1] >= bounding_box[3] {
-            return Err(invalid_font(user, "font bounding box is empty or inverted"));
+            return Err(invalid_font(
+                origin,
+                "font bounding box is empty or inverted",
+            ));
         }
         let hhea = face.hhea().map_err(|error| {
-            invalid_font(user, format!("cannot read horizontal metrics: {error}"))
+            invalid_font(origin, format!("cannot read horizontal metrics: {error}"))
         })?;
         let ascender = hhea.ascender().to_i16();
         let descender = hhea.descender().to_i16();
         if ascender <= descender {
             return Err(invalid_font(
-                user,
+                origin,
                 "ascender must be greater than descender",
             ));
         }
         let maxp = face
             .maxp()
-            .map_err(|error| invalid_font(user, format!("cannot read glyph count: {error}")))?;
+            .map_err(|error| invalid_font(origin, format!("cannot read glyph count: {error}")))?;
         let num_glyphs = maxp.num_glyphs();
         if num_glyphs < 2 {
             return Err(invalid_font(
-                user,
+                origin,
                 "font must contain glyph 0 plus at least one renderable glyph",
             ));
         }
         let hmtx = face
             .hmtx()
-            .map_err(|error| invalid_font(user, format!("cannot read hmtx metrics: {error}")))?;
+            .map_err(|error| invalid_font(origin, format!("cannot read hmtx metrics: {error}")))?;
         let hmtx_advances: Vec<u16> = hmtx
             .h_metrics()
             .iter()
             .map(|metric| metric.advance.get())
             .collect();
         if hmtx_advances.is_empty() {
-            return Err(invalid_font(user, "hmtx table contains no advance metrics"));
+            return Err(invalid_font(
+                origin,
+                "hmtx table contains no advance metrics",
+            ));
         }
         let os2 = face
             .os2()
-            .map_err(|error| invalid_font(user, format!("OS/2 table is required: {error}")))?;
-        if user && (os2.us_weight_class() != 400 || os2.us_width_class() != 5) {
+            .map_err(|error| invalid_font(origin, format!("OS/2 table is required: {error}")))?;
+        if origin == FontOrigin::UserPack
+            && (os2.us_weight_class() != 400 || os2.us_width_class() != 5)
+        {
             return Err(invalid_font(
-                true,
+                origin,
                 "expected a Regular weight (400), normal-width (5) static family face",
             ));
         }
         let fs_type = os2.fs_type();
         if fs_type & 0x0002 != 0 {
             return Err(invalid_font(
-                user,
+                origin,
                 "OS/2 fsType forbids embedding (restricted-license embedding bit is set)",
             ));
         }
         if fs_type & 0x0200 != 0 {
             return Err(invalid_font(
-                user,
+                origin,
                 "OS/2 fsType permits bitmap embedding only, but PDF output embeds outlines",
             ));
         }
@@ -702,7 +962,7 @@ impl EmbeddedFont {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         {
-            return Err(invalid_font(user, "unsafe PDF PostScript name"));
+            return Err(invalid_font(origin, "unsafe PDF PostScript name"));
         }
         if resource_name.is_empty()
             || resource_name.len() > 127
@@ -710,12 +970,9 @@ impl EmbeddedFont {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         {
-            return Err(invalid_font(user, "unsafe PDF resource name"));
+            return Err(invalid_font(origin, "unsafe PDF resource name"));
         }
 
-        // Precompute cmap subtable index, ASCII coverage mask, and HarfRust
-        // GSUB/GPOS shaping caches once at load time. Only pre-compress the
-        // full TTF stream when OS/2 fsType forbids subsetting (bit 0x0100).
         let mapping_index = MappingIndex::new(&face);
         let charmap = mapping_index.charmap(&face);
         let mut ascii_coverage = 0_u128;
@@ -727,11 +984,7 @@ impl EmbeddedFont {
         }
         let shaper_data = ShaperData::new(&face);
         let embedding_mode = if fs_type & 0x0100 != 0 {
-            let (compressed_stream, stream_is_compressed) = precompress_font_bytes(raw);
-            FontEmbeddingMode::FullOnly {
-                compressed_stream,
-                stream_is_compressed,
-            }
+            FontEmbeddingMode::FullOnly(precompress_font_bytes(raw))
         } else {
             FontEmbeddingMode::Subsettable
         };
@@ -746,6 +999,7 @@ impl EmbeddedFont {
             capital_height,
             num_glyphs,
             hmtx_advances,
+            gid_to_codepoints: OnceLock::new(),
             ascii_coverage,
             mapping_index,
             shaper_data,
@@ -755,6 +1009,29 @@ impl EmbeddedFont {
             resource_name,
             supported_scripts,
         })
+    }
+
+    fn gid_to_codepoints(&self) -> Option<&[(u16, u32)]> {
+        let index = self.gid_to_codepoints.get_or_init(|| {
+            let Ok(face) = FontRef::new(self.bytes.as_slice()) else {
+                return Vec::new();
+            };
+            let charmap = self.mapping_index.charmap(&face);
+            let mut entries: Vec<(u16, u32)> = charmap
+                .mappings()
+                .filter_map(|(cp, glyph_id)| {
+                    u16::try_from(glyph_id.to_u32()).ok().map(|gid| (gid, cp))
+                })
+                .collect();
+            entries.sort_unstable();
+            entries
+        });
+        (!index.is_empty()).then_some(index.as_slice())
+    }
+
+    pub(super) fn covers_ascii_str(&self, text: &str) -> bool {
+        text.bytes()
+            .all(|byte| (self.ascii_coverage >> byte) & 1 != 0)
     }
 
     pub const fn units_per_em(&self) -> u16 {
@@ -767,6 +1044,10 @@ impl EmbeddedFont {
 
     pub const fn descender(&self) -> i16 {
         self.descender
+    }
+
+    pub(super) fn glyph_pdf_width_1000(&self, gid: u16) -> Result<i64> {
+        self.glyph_width(gid).map(|width| self.scale_width(width))
     }
 
     fn supports_script(&self, script: Script) -> bool {
@@ -809,31 +1090,6 @@ impl EmbeddedFont {
         })
     }
 
-    fn build_buffer(
-        text: &str,
-        rtl: bool,
-        script: Script,
-        language: Option<&str>,
-    ) -> Result<UnicodeBuffer> {
-        let mut buffer = UnicodeBuffer::new();
-        buffer.push_str(text);
-        buffer.set_direction(if rtl {
-            Direction::RightToLeft
-        } else {
-            Direction::LeftToRight
-        });
-        let open_type_script = script
-            .short_name()
-            .parse::<OpenTypeScript>()
-            .map_err(|error| Error::PdfOverlay(format!("invalid shaping script: {error}")))?;
-        buffer.set_script(open_type_script);
-        if let Some(language) = language.and_then(|value| value.parse::<Language>().ok()) {
-            buffer.set_language(language);
-        }
-        buffer.set_cluster_level(BufferClusterLevel::MonotoneGraphemes);
-        Ok(buffer)
-    }
-
     fn shape(
         &self,
         text: &str,
@@ -845,98 +1101,32 @@ impl EmbeddedFont {
             Error::PdfOverlay(format!("failed to parse validated font: {error}"))
         })?;
         let shaper = self.shaper_data.shaper(&face).build();
-        self.shape_with_shaper(&shaper, text, rtl, script, language)
-    }
-
-    fn shape_with_shaper(
-        &self,
-        shaper: &Shaper<'_>,
-        text: &str,
-        rtl: bool,
-        script: Script,
-        language: Option<&str>,
-    ) -> Result<Vec<RawGlyph>> {
-        let buffer = Self::build_buffer(text, rtl, script, language)?;
-        let glyph_buffer = shaper.shape(buffer, ShapeOptions::default());
-        glyph_buffer
-            .glyph_infos()
-            .iter()
-            .zip(glyph_buffer.glyph_positions())
-            .map(|(info, position)| {
-                let gid = u16::try_from(info.glyph_id).map_err(|_| {
-                    Error::PdfOverlay(format!(
-                        "font {} returned out-of-range glyph {}",
-                        self.postscript_name, info.glyph_id
-                    ))
-                })?;
-                if gid == 0 {
-                    return Err(Error::PdfOverlay(format!(
-                        "font {} shaped missing glyph for {text:?}",
-                        self.postscript_name
-                    )));
-                }
-                Ok(RawGlyph {
-                    gid,
-                    cluster: usize::try_from(info.cluster).map_err(|_| {
-                        Error::PdfOverlay("shaper cluster index overflow".to_string())
-                    })?,
-                    x_advance: position.x_advance,
-                    y_advance: position.y_advance,
-                    x_offset: position.x_offset,
-                    y_offset: position.y_offset,
-                })
-            })
-            .collect()
-    }
-
-    fn measure_advance_with_shaper(
-        &self,
-        shaper: &Shaper<'_>,
-        text: &str,
-        rtl: bool,
-        script: Script,
-        language: Option<&str>,
-    ) -> Result<i32> {
-        let buffer = Self::build_buffer(text, rtl, script, language)?;
-        let glyph_buffer = shaper.shape(buffer, ShapeOptions::default());
-        let mut total_advance = 0_i32;
-        for (info, position) in glyph_buffer
-            .glyph_infos()
-            .iter()
-            .zip(glyph_buffer.glyph_positions())
-        {
-            let gid = u16::try_from(info.glyph_id).map_err(|_| {
-                Error::PdfOverlay(format!(
-                    "font {} returned out-of-range glyph {}",
-                    self.postscript_name, info.glyph_id
-                ))
-            })?;
-            if gid == 0 {
-                return Err(Error::PdfOverlay(format!(
-                    "font {} shaped missing glyph for {text:?}",
-                    self.postscript_name
-                )));
-            }
-            total_advance += position.x_advance;
+        let ot_script = parse_open_type_script(script)?;
+        let ot_lang = parse_language(language);
+        let mut buffer = UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.set_direction(if rtl {
+            Direction::RightToLeft
+        } else {
+            Direction::LeftToRight
+        });
+        buffer.set_script(ot_script);
+        if let Some(lang) = ot_lang {
+            buffer.set_language(lang);
         }
-        Ok(total_advance)
+        buffer.set_cluster_level(BufferClusterLevel::MonotoneGraphemes);
+        let glyph_buffer = shaper.shape(buffer, ShapeOptions::default());
+        extract_raw_glyphs(self, text, &glyph_buffer)
     }
 
     pub(super) fn cid_for(encoding: &FontEncoding, gid: u16, unicode: Option<&str>) -> Result<u16> {
         encoding
-            .by_glyph
-            .get(&GlyphKey {
-                gid,
-                unicode: unicode.map(ToOwned::to_owned),
-            })
-            .copied()
+            .by_gid
+            .get(&gid)
+            .and_then(|slot| slot.find(unicode))
             .ok_or_else(|| Error::PdfOverlay(format!("no CID assigned for shaped glyph {gid}")))
     }
 
-    /// Look up the `hmtx` advance width (font units) from the pre-extracted
-    /// advance table, with the TrueType monospaced-tail fallback to the final
-    /// `hMetric` entry. Fails loudly for out-of-range glyph ids instead of
-    /// silently degrading to zero-width PDF `W` entries.
     fn glyph_width(&self, glyph_id: u16) -> Result<u16> {
         if glyph_id >= self.num_glyphs {
             return Err(Error::PdfOverlay(format!(
@@ -958,124 +1148,123 @@ impl EmbeddedFont {
 
     fn embed_in_document(
         &self,
-        doc: &mut Document,
-        page_id: ObjectId,
+        doc: &mut PdfDoc,
+        page_id: u32,
         encoding: &FontEncoding,
     ) -> Result<()> {
         let used_gids: BTreeSet<u16> = encoding.glyphs.iter().map(|glyph| glyph.gid).collect();
         let (font_name, font_file_id, cid_to_gid_id) = match &self.embedding_mode {
             FontEmbeddingMode::Subsettable => {
-                match subset_truetype_font(self.bytes.as_slice(), &used_gids)? {
+                match subset_truetype_font_with_cmap(
+                    self.bytes.as_slice(),
+                    &used_gids,
+                    self.gid_to_codepoints(),
+                )? {
                     SubsetOutcome::Subsetted(subset) => {
                         let tag = SubsetTag::derive(&self.family_name, &used_gids);
                         let prefixed_name = tag.prefixed_font_name(&self.postscript_name);
-                        let font_file_id = Self::create_subset_font_file(doc, subset.bytes());
+                        let font_file_id = Self::create_subset_font_file(doc, subset.bytes())?;
                         let cid_to_gid_id =
                             Self::create_remapped_cid_to_gid_map(doc, encoding, &subset)?;
                         (prefixed_name, font_file_id, cid_to_gid_id)
                     }
                     SubsetOutcome::FullEmbeddingRequired => {
-                        let (compressed, is_compressed) =
-                            precompress_font_bytes(self.bytes.as_slice());
+                        let encoded = precompress_font_bytes(self.bytes.as_slice());
                         let font_file_id = Self::create_precompressed_font_file(
                             doc,
                             self.bytes.as_slice().len(),
-                            &compressed,
-                            is_compressed,
-                        );
-                        let cid_to_gid_id = Self::create_cid_to_gid_map(doc, encoding);
+                            &encoded,
+                        )?;
+                        let cid_to_gid_id = Self::create_cid_to_gid_map(doc, encoding)?;
                         (self.postscript_name.clone(), font_file_id, cid_to_gid_id)
                     }
                 }
             }
-            FontEmbeddingMode::FullOnly {
-                compressed_stream,
-                stream_is_compressed,
-            } => {
+            FontEmbeddingMode::FullOnly(encoded) => {
                 let font_file_id = Self::create_precompressed_font_file(
                     doc,
                     self.bytes.as_slice().len(),
-                    compressed_stream,
-                    *stream_is_compressed,
-                );
-                let cid_to_gid_id = Self::create_cid_to_gid_map(doc, encoding);
+                    encoded,
+                )?;
+                let cid_to_gid_id = Self::create_cid_to_gid_map(doc, encoding)?;
                 (self.postscript_name.clone(), font_file_id, cid_to_gid_id)
             }
         };
-        let font_descriptor_id = self.create_font_descriptor(doc, font_file_id, &font_name);
+        let font_descriptor_id = self.create_font_descriptor(doc, font_file_id, &font_name)?;
         let cid_font_id =
             self.create_cid_font(doc, font_descriptor_id, cid_to_gid_id, encoding, &font_name)?;
-        let to_unicode_id = Self::create_to_unicode_cmap(doc, encoding);
-        let type0_font_id = Self::create_type0_font(doc, cid_font_id, to_unicode_id, &font_name);
+        let to_unicode_id = Self::create_to_unicode_cmap(doc, encoding)?;
+        let type0_font_id = Self::create_type0_font(doc, cid_font_id, to_unicode_id, &font_name)?;
         Self::add_font_to_page(doc, page_id, &self.resource_name, type0_font_id)
     }
 
-    fn create_subset_font_file(doc: &mut Document, raw_bytes: &[u8]) -> ObjectId {
-        let mut dictionary = lopdf::Dictionary::new();
+    fn create_subset_font_file(doc: &mut PdfDoc, raw_bytes: &[u8]) -> Result<u32> {
+        let mut dictionary = PdfDict::new();
         dictionary.set(
-            "Length1",
-            Object::Integer(i64::try_from(raw_bytes.len()).unwrap_or(i64::MAX)),
+            b"Length1",
+            PdfVal::Int(i64::try_from(raw_bytes.len()).unwrap_or(i64::MAX)),
         );
-        let mut stream = Stream::new(dictionary, raw_bytes.to_vec());
-        let compressed = stream.compress().is_ok() && stream.dict.get(b"Filter").is_ok();
-        doc.add_object(Object::Stream(stream.with_compression(!compressed)))
+        doc.add_object(PdfVal::Stream(PdfStream::compressed(dictionary, raw_bytes)))
     }
 
     fn create_precompressed_font_file(
-        doc: &mut Document,
+        doc: &mut PdfDoc,
         raw_len: usize,
-        compressed_stream: &[u8],
-        stream_is_compressed: bool,
-    ) -> ObjectId {
-        let mut dictionary = lopdf::Dictionary::new();
+        encoded: &EncodedFontStream,
+    ) -> Result<u32> {
+        let mut dictionary = PdfDict::new();
         dictionary.set(
-            "Length1",
-            Object::Integer(i64::try_from(raw_len).unwrap_or(i64::MAX)),
+            b"Length1",
+            PdfVal::Int(i64::try_from(raw_len).unwrap_or(i64::MAX)),
         );
-        if stream_is_compressed {
-            dictionary.set("Filter", Object::Name(b"FlateDecode".to_vec()));
-        }
-        doc.add_object(Object::Stream(
-            Stream::new(dictionary, compressed_stream.to_vec())
-                .with_compression(!stream_is_compressed),
-        ))
+        let stream = match encoded {
+            EncodedFontStream::FlateCompressed(data) => {
+                dictionary.set(b"Filter", PdfVal::name(b"FlateDecode"));
+                PdfStream::raw(dictionary, data.to_vec())
+            }
+            EncodedFontStream::Raw(data) => PdfStream::new(dictionary, data.to_vec()),
+        };
+        doc.add_object(PdfVal::Stream(stream))
     }
 
     fn create_font_descriptor(
         &self,
-        doc: &mut Document,
-        font_file_id: ObjectId,
+        doc: &mut PdfDoc,
+        font_file_id: u32,
         font_name: &str,
-    ) -> ObjectId {
+    ) -> Result<u32> {
         let [x_min, y_min, x_max, y_max] = self.bounding_box;
-        let dictionary = lopdf::Dictionary::from_iter([
-            ("Type", Object::Name(b"FontDescriptor".to_vec())),
-            ("FontName", Object::Name(font_name.as_bytes().to_vec())),
+        let dictionary = PdfDict::from_iter([
+            (b"Type".as_slice(), PdfVal::name(b"FontDescriptor")),
+            (b"FontName".as_slice(), PdfVal::name(font_name.as_bytes())),
             (
-                "FontFamily",
-                Object::String(
-                    self.family_name.as_bytes().to_vec(),
-                    lopdf::StringFormat::Literal,
-                ),
+                b"FontFamily".as_slice(),
+                PdfVal::lit_str(self.family_name.as_bytes()),
             ),
-            ("Flags", Object::Integer(32)),
+            (b"Flags".as_slice(), PdfVal::Int(32)),
             (
-                "FontBBox",
-                Object::Array(vec![
-                    i64::from(x_min).into(),
-                    i64::from(y_min).into(),
-                    i64::from(x_max).into(),
-                    i64::from(y_max).into(),
+                b"FontBBox".as_slice(),
+                PdfVal::Array(vec![
+                    PdfVal::Int(i64::from(x_min)),
+                    PdfVal::Int(i64::from(y_min)),
+                    PdfVal::Int(i64::from(x_max)),
+                    PdfVal::Int(i64::from(y_max)),
                 ]),
             ),
-            ("ItalicAngle", Object::Integer(0)),
-            ("Ascent", Object::Integer(i64::from(self.ascender))),
-            ("Descent", Object::Integer(i64::from(self.descender))),
-            ("CapHeight", Object::Integer(i64::from(self.capital_height))),
-            ("StemV", Object::Integer(90)),
-            ("FontFile2", Object::Reference(font_file_id)),
+            (b"ItalicAngle".as_slice(), PdfVal::Int(0)),
+            (b"Ascent".as_slice(), PdfVal::Int(i64::from(self.ascender))),
+            (
+                b"Descent".as_slice(),
+                PdfVal::Int(i64::from(self.descender)),
+            ),
+            (
+                b"CapHeight".as_slice(),
+                PdfVal::Int(i64::from(self.capital_height)),
+            ),
+            (b"StemV".as_slice(), PdfVal::Int(90)),
+            (b"FontFile2".as_slice(), PdfVal::Ref(font_file_id)),
         ]);
-        doc.add_object(Object::Dictionary(dictionary))
+        doc.add_object(PdfVal::Dict(dictionary))
     }
 
     fn scale_width(&self, width: u16) -> i64 {
@@ -1084,58 +1273,50 @@ impl EmbeddedFont {
 
     fn create_cid_font(
         &self,
-        doc: &mut Document,
-        descriptor_id: ObjectId,
-        cid_to_gid_id: ObjectId,
+        doc: &mut PdfDoc,
+        descriptor_id: u32,
+        cid_to_gid_id: u32,
         encoding: &FontEncoding,
         font_name: &str,
-    ) -> Result<ObjectId> {
-        // Rendered glyphs use explicit `Tm` positions from HarfRust GPOS
-        // shaping (which is context-dependent per pair/mark), whereas the
-        // per-CID PDF `W` array can store only one static width per CID and
-        // uses spec-correct `hmtx` advances for viewer selection/reflow.
+    ) -> Result<u32> {
+        // Per-CID PDF W entries store static hmtx advances for viewer selection
+        // and TJ cursor accounting while GPOS adjustments are emitted explicitly.
         let widths = encoding
             .glyphs
             .iter()
             .map(|glyph| {
                 self.glyph_width(glyph.gid)
-                    .map(|width| Object::Integer(self.scale_width(width)))
+                    .map(|width| PdfVal::Int(self.scale_width(width)))
             })
             .collect::<Result<Vec<_>>>()?;
-        let dictionary = lopdf::Dictionary::from_iter([
-            ("Type", Object::Name(b"Font".to_vec())),
-            ("Subtype", Object::Name(b"CIDFontType2".to_vec())),
-            ("BaseFont", Object::Name(font_name.as_bytes().to_vec())),
+        let dictionary = PdfDict::from_iter([
+            (b"Type".as_slice(), PdfVal::name(b"Font")),
+            (b"Subtype".as_slice(), PdfVal::name(b"CIDFontType2")),
+            (b"BaseFont".as_slice(), PdfVal::name(font_name.as_bytes())),
             (
-                "CIDSystemInfo",
-                Object::Dictionary(lopdf::Dictionary::from_iter([
-                    (
-                        "Registry",
-                        Object::String(b"Adobe".to_vec(), lopdf::StringFormat::Literal),
-                    ),
-                    (
-                        "Ordering",
-                        Object::String(b"Identity".to_vec(), lopdf::StringFormat::Literal),
-                    ),
-                    ("Supplement", Object::Integer(0)),
+                b"CIDSystemInfo".as_slice(),
+                PdfVal::Dict(PdfDict::from_iter([
+                    (b"Registry".as_slice(), PdfVal::lit_str(b"Adobe")),
+                    (b"Ordering".as_slice(), PdfVal::lit_str(b"Identity")),
+                    (b"Supplement".as_slice(), PdfVal::Int(0)),
                 ])),
             ),
-            ("FontDescriptor", Object::Reference(descriptor_id)),
-            ("DW", Object::Integer(1000)),
+            (b"FontDescriptor".as_slice(), PdfVal::Ref(descriptor_id)),
+            (b"DW".as_slice(), PdfVal::Int(1000)),
             (
-                "W",
-                Object::Array(vec![Object::Integer(1), Object::Array(widths)]),
+                b"W".as_slice(),
+                PdfVal::Array(vec![PdfVal::Int(1), PdfVal::Array(widths)]),
             ),
-            ("CIDToGIDMap", Object::Reference(cid_to_gid_id)),
+            (b"CIDToGIDMap".as_slice(), PdfVal::Ref(cid_to_gid_id)),
         ]);
-        Ok(doc.add_object(Object::Dictionary(dictionary)))
+        doc.add_object(PdfVal::Dict(dictionary))
     }
 
     fn create_remapped_cid_to_gid_map(
-        doc: &mut Document,
+        doc: &mut PdfDoc,
         encoding: &FontEncoding,
         subset: &SubsetFont,
-    ) -> Result<ObjectId> {
+    ) -> Result<u32> {
         let mut map = vec![0_u8; (encoding.glyphs.len() + 1) * 2];
         for glyph in &encoding.glyphs {
             let remapped_gid = subset.remap_gid(glyph.gid).ok_or_else(|| {
@@ -1147,23 +1328,19 @@ impl EmbeddedFont {
             let offset = usize::from(glyph.cid) * 2;
             map[offset..offset + 2].copy_from_slice(&remapped_gid.to_be_bytes());
         }
-        let mut stream = Stream::new(lopdf::Dictionary::new(), map);
-        let _ = stream.compress();
-        Ok(doc.add_object(Object::Stream(stream)))
+        doc.add_object(PdfVal::Stream(PdfStream::compressed(PdfDict::new(), &map)))
     }
 
-    fn create_cid_to_gid_map(doc: &mut Document, encoding: &FontEncoding) -> ObjectId {
+    fn create_cid_to_gid_map(doc: &mut PdfDoc, encoding: &FontEncoding) -> Result<u32> {
         let mut map = vec![0_u8; (encoding.glyphs.len() + 1) * 2];
         for glyph in &encoding.glyphs {
             let offset = usize::from(glyph.cid) * 2;
             map[offset..offset + 2].copy_from_slice(&glyph.gid.to_be_bytes());
         }
-        let mut stream = Stream::new(lopdf::Dictionary::new(), map);
-        let _ = stream.compress();
-        doc.add_object(Object::Stream(stream))
+        doc.add_object(PdfVal::Stream(PdfStream::compressed(PdfDict::new(), &map)))
     }
 
-    fn create_to_unicode_cmap(doc: &mut Document, encoding: &FontEncoding) -> ObjectId {
+    fn create_to_unicode_cmap(doc: &mut PdfDoc, encoding: &FontEncoding) -> Result<u32> {
         let mut cmap = String::from(
             "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
              /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
@@ -1187,131 +1364,82 @@ impl EmbeddedFont {
             cmap.push_str("endbfchar\n");
         }
         cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend");
-        doc.add_object(Object::Stream(Stream::new(
-            lopdf::Dictionary::new(),
-            cmap.into_bytes(),
+        doc.add_object(PdfVal::Stream(PdfStream::compressed(
+            PdfDict::new(),
+            cmap.as_bytes(),
         )))
     }
 
     fn create_type0_font(
-        doc: &mut Document,
-        cid_font_id: ObjectId,
-        to_unicode_id: ObjectId,
+        doc: &mut PdfDoc,
+        cid_font_id: u32,
+        to_unicode_id: u32,
         font_name: &str,
-    ) -> ObjectId {
-        doc.add_object(Object::Dictionary(lopdf::Dictionary::from_iter([
-            ("Type", Object::Name(b"Font".to_vec())),
-            ("Subtype", Object::Name(b"Type0".to_vec())),
-            ("BaseFont", Object::Name(font_name.as_bytes().to_vec())),
-            ("Encoding", Object::Name(b"Identity-H".to_vec())),
+    ) -> Result<u32> {
+        doc.add_object(PdfVal::Dict(PdfDict::from_iter([
+            (b"Type".as_slice(), PdfVal::name(b"Font")),
+            (b"Subtype".as_slice(), PdfVal::name(b"Type0")),
+            (b"BaseFont".as_slice(), PdfVal::name(font_name.as_bytes())),
+            (b"Encoding".as_slice(), PdfVal::name(b"Identity-H")),
             (
-                "DescendantFonts",
-                Object::Array(vec![Object::Reference(cid_font_id)]),
+                b"DescendantFonts".as_slice(),
+                PdfVal::Array(vec![PdfVal::Ref(cid_font_id)]),
             ),
-            ("ToUnicode", Object::Reference(to_unicode_id)),
+            (b"ToUnicode".as_slice(), PdfVal::Ref(to_unicode_id)),
         ])))
     }
 
     fn add_font_to_page(
-        doc: &mut Document,
-        page_id: ObjectId,
+        doc: &mut PdfDoc,
+        page_id: u32,
         resource_name: &str,
-        font_id: ObjectId,
+        font_id: u32,
     ) -> Result<()> {
         let mut resources = Self::resolve_resources(doc, page_id)?;
-        let mut fonts = match resources.get(b"Font").ok() {
-            Some(Object::Dictionary(dictionary)) => dictionary.clone(),
-            Some(Object::Reference(object_id)) => doc
-                .get_object(*object_id)
-                .map_err(|error| Error::Lopdf(format!("failed to resolve fonts: {error}")))?
-                .as_dict()
-                .map_err(|_| Error::Lopdf("Resources Font is not a dictionary".to_string()))?
-                .clone(),
-            Some(_) => {
-                return Err(Error::Lopdf(
-                    "Resources Font entry is not a dictionary".to_string(),
-                ));
-            }
-            None => lopdf::Dictionary::new(),
+        let mut fonts = match resources.get(b"Font") {
+            Some(object) => match doc.resolve_val(object, "Resources Font")? {
+                PdfVal::Dict(dictionary) => dictionary.clone(),
+                PdfVal::Null => PdfDict::new(),
+                _ => {
+                    return Err(Error::PdfStructure(
+                        "Resources Font is not a dictionary".to_string(),
+                    ));
+                }
+            },
+            None => PdfDict::new(),
         };
-        fonts.set(resource_name, Object::Reference(font_id));
-        resources.set("Font", Object::Dictionary(fonts));
-        let page = doc
-            .get_object_mut(page_id)
-            .map_err(|error| Error::Lopdf(format!("failed to get page: {error}")))?;
-        let Object::Dictionary(page) = page else {
-            return Err(Error::Lopdf("page object is not a dictionary".to_string()));
+        fonts.set(resource_name.as_bytes(), PdfVal::Ref(font_id));
+        resources.set(b"Font", PdfVal::Dict(fonts));
+
+        let resolved_page_id = doc.resolve_indirect_id(page_id, "Page")?;
+        let page = doc.get_mut(resolved_page_id).ok_or_else(|| {
+            Error::PdfStructure(format!("failed to get page ({resolved_page_id}, 0)"))
+        })?;
+        let PdfVal::Dict(page) = page else {
+            return Err(Error::PdfStructure(
+                "page object is not a dictionary".to_string(),
+            ));
         };
-        page.set("Resources", Object::Dictionary(resources));
+        page.set(b"Resources", PdfVal::Dict(resources));
         Ok(())
     }
 
-    fn resolve_resources(doc: &Document, page_id: ObjectId) -> Result<lopdf::Dictionary> {
-        let page = doc
-            .get_object(page_id)
-            .map_err(|error| Error::Lopdf(format!("failed to get page: {error}")))?;
-        let Object::Dictionary(page) = page else {
-            return Err(Error::Lopdf("page object is not a dictionary".to_string()));
+    fn resolve_resources(doc: &PdfDoc, page_id: u32) -> Result<PdfDict> {
+        let page = doc.resolve_object(page_id, "Page")?;
+        let PdfVal::Dict(page) = page else {
+            return Err(Error::PdfStructure(
+                "page object is not a dictionary".to_string(),
+            ));
         };
-        if let Ok(resources) = page.get(b"Resources") {
-            return Self::resolve_dict_object(doc, resources)?
-                .ok_or_else(|| Error::Lopdf("Page Resources is not a dictionary".to_string()));
-        }
-        let Some(Object::Reference(parent_id)) = page.get(b"Parent").ok() else {
-            return Ok(lopdf::Dictionary::new());
-        };
-        Self::resolve_inherited_resources(doc, *parent_id)?
-            .map_or_else(|| Ok(lopdf::Dictionary::new()), Ok)
-    }
-
-    fn resolve_dict_object(doc: &Document, object: &Object) -> Result<Option<lopdf::Dictionary>> {
-        match object {
-            Object::Dictionary(dictionary) => Ok(Some(dictionary.clone())),
-            Object::Reference(object_id) => match doc.get_object(*object_id) {
-                Ok(Object::Dictionary(dictionary)) => Ok(Some(dictionary.clone())),
-                Ok(_) => Ok(None),
-                Err(error) => Err(Error::Lopdf(format!(
-                    "failed to resolve dictionary {object_id:?}: {error}"
-                ))),
+        match page.get(b"Resources") {
+            Some(resources) => match doc.resolve_val(resources, "Resources")? {
+                PdfVal::Dict(dictionary) => Ok(dictionary.clone()),
+                PdfVal::Null => Ok(PdfDict::new()),
+                _ => Err(Error::PdfStructure(
+                    "Page Resources is not a dictionary".to_string(),
+                )),
             },
-            _ => Ok(None),
-        }
-    }
-
-    fn resolve_inherited_resources(
-        doc: &Document,
-        mut parent_id: ObjectId,
-    ) -> Result<Option<lopdf::Dictionary>> {
-        let mut visited = HashSet::new();
-        loop {
-            if !visited.insert(parent_id) {
-                return Err(Error::Lopdf("cycle in page Parent chain".to_string()));
-            }
-            let parent = doc
-                .get_object(parent_id)
-                .map_err(|error| Error::Lopdf(format!("failed to get Pages node: {error}")))?;
-            let Object::Dictionary(parent) = parent else {
-                return Err(Error::Lopdf("Pages node is not a dictionary".to_string()));
-            };
-            if let Ok(resources) = parent.get(b"Resources") {
-                return Self::resolve_dict_object(doc, resources)?.map_or_else(
-                    || {
-                        Err(Error::Lopdf(
-                            "inherited Resources is not a dictionary".to_string(),
-                        ))
-                    },
-                    |dictionary| Ok(Some(dictionary)),
-                );
-            }
-            match parent.get(b"Parent").ok() {
-                Some(Object::Reference(next)) => parent_id = *next,
-                Some(_) => {
-                    return Err(Error::Lopdf(
-                        "Pages Parent is not an indirect reference".to_string(),
-                    ));
-                }
-                None => return Ok(None),
-            }
+            None => Ok(PdfDict::new()),
         }
     }
 }

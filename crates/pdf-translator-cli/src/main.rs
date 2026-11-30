@@ -1,26 +1,24 @@
-//! PDF Translator CLI - Command line tool for translating PDF documents.
-
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::io::{IsTerminal, Write as _};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
-use indicatif::{ProgressBar, ProgressStyle};
+use futures::stream::{self, StreamExt};
+use pdf_translator_core::config::DotEnv;
 use pdf_translator_core::pdf::combine_pdfs;
+use pdf_translator_core::telemetry::init_otlp_from_env_with_dotenv;
 use pdf_translator_core::{
-    AppConfig, FontRegistry, Lang, OpenAiTranslator, PageIndex, PageOutcome, PdfDocument,
-    PdfTranslator, TextColor, TranslatedPage, TranslationCache,
+    ApiKey, AppConfig, FontRegistry, Lang, NormalizedRgb, PageIndex, PageOutcome, PdfDocument,
+    PdfTranslator, PooledHttpClient, TranslateMode, TranslationCache, TranslationSource,
 };
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tracing::{Instrument, Level, info, info_span, warn};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::{fmt, prelude::*};
@@ -30,6 +28,100 @@ const MIN_CONCURRENCY: usize = 1;
 const MAX_CONCURRENCY: usize = 16;
 const MAX_PAGE_RANGE_COMPONENTS: usize = 4_096;
 const MAX_TEMP_OUTPUT_ATTEMPTS: usize = 128;
+const PROGRESS_BAR_WIDTH: usize = 32;
+const PROGRESS_BAR_FILLED: &str = "################################";
+const PROGRESS_BAR_EMPTY: &str = "--------------------------------";
+
+struct CliProgress {
+    total: usize,
+    completed: usize,
+    started: Instant,
+    interactive: bool,
+    finished: bool,
+}
+
+impl CliProgress {
+    fn new(total: usize) -> Self {
+        let progress = Self {
+            total: total.max(1),
+            completed: 0,
+            started: Instant::now(),
+            interactive: std::io::stderr().is_terminal(),
+            finished: false,
+        };
+        progress.render();
+        progress
+    }
+
+    fn println(&self, message: &str) {
+        let mut stderr = std::io::stderr().lock();
+        if self.interactive {
+            let _ = write!(stderr, "\r\x1b[2K{message}\n");
+            self.write_bar(&mut stderr);
+        } else {
+            let _ = writeln!(stderr, "{message}");
+        }
+        let _ = stderr.flush();
+    }
+
+    fn inc(&mut self) {
+        self.completed = self.completed.saturating_add(1).min(self.total);
+        self.render();
+    }
+
+    fn finish(&mut self, message: &str) {
+        self.finished = true;
+        if !self.interactive {
+            return;
+        }
+        let mut stderr = std::io::stderr().lock();
+        let elapsed = self.started.elapsed().as_secs();
+        let _ = writeln!(
+            stderr,
+            "\r\x1b[2K[{elapsed:>3}s] {}/{} {message}",
+            self.completed, self.total
+        );
+        let _ = stderr.flush();
+    }
+
+    fn render(&self) {
+        if !self.interactive {
+            return;
+        }
+        let mut stderr = std::io::stderr().lock();
+        self.write_bar(&mut stderr);
+        let _ = stderr.flush();
+    }
+
+    fn write_bar(&self, stderr: &mut impl std::io::Write) {
+        let filled = self
+            .completed
+            .saturating_mul(PROGRESS_BAR_WIDTH)
+            .checked_div(self.total)
+            .unwrap_or(0)
+            .min(PROGRESS_BAR_WIDTH);
+        let empty = PROGRESS_BAR_WIDTH.saturating_sub(filled);
+        let elapsed = self.started.elapsed().as_secs();
+        let _ = write!(
+            stderr,
+            "\r\x1b[2K[{elapsed:>3}s] [{}{}] {}/{}",
+            &PROGRESS_BAR_FILLED[..filled],
+            &PROGRESS_BAR_EMPTY[..empty],
+            self.completed,
+            self.total
+        );
+    }
+}
+
+impl Drop for CliProgress {
+    fn drop(&mut self) {
+        if self.interactive && !self.finished {
+            let mut stderr = std::io::stderr().lock();
+            let _ = write!(stderr, "\r\x1b[2K");
+            let _ = stderr.flush();
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ColorOption {
@@ -40,14 +132,14 @@ enum ColorOption {
     Purple,
 }
 
-impl From<ColorOption> for TextColor {
+impl From<ColorOption> for NormalizedRgb {
     fn from(opt: ColorOption) -> Self {
         match opt {
-            ColorOption::DarkRed => Self::dark_red(),
-            ColorOption::Black => Self::black(),
-            ColorOption::Blue => Self::blue(),
-            ColorOption::DarkGreen => Self::dark_green(),
-            ColorOption::Purple => Self::purple(),
+            ColorOption::DarkRed => Self::DARK_RED,
+            ColorOption::Black => Self::BLACK,
+            ColorOption::Blue => Self::BLUE,
+            ColorOption::DarkGreen => Self::DARK_GREEN,
+            ColorOption::Purple => Self::PURPLE,
         }
     }
 }
@@ -71,72 +163,84 @@ impl PageConcurrency {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CachePolicy {
-    Enabled,
-    Disabled,
-}
-
 struct TranslationSummary {
     pdf_pages: Vec<Vec<u8>>,
-    fallback_pages: Vec<usize>,
+    fallback_pages: Vec<PageIndex>,
 }
 
 #[derive(Parser, Debug)]
 #[command(name = "pdf-translate")]
 #[command(author, version, about = "Translate PDF documents", long_about = None)]
 struct Args {
-    /// Input PDF file
-    #[arg(required = true)]
+    #[arg(required = true, help = "Input PDF file")]
     input: PathBuf,
 
-    /// Output PDF file (default: `input-<target>.pdf`)
-    #[arg(short, long)]
+    #[arg(short, long, help = "Output PDF file (default: `input-<target>.pdf`)")]
     output: Option<PathBuf>,
 
-    /// Source language code
-    #[arg(short = 's', long)]
+    #[arg(short = 's', long, help = "Source language code")]
     source: Option<String>,
 
-    /// Target language code
-    #[arg(short = 't', long)]
+    #[arg(short = 't', long, help = "Target language code")]
     target: Option<String>,
 
-    /// OpenAI API base URL
-    #[arg(long, env = "OPENAI_API_BASE")]
+    #[arg(long, env = "OPENAI_API_BASE", help = "OpenAI API base URL")]
     api_base: Option<String>,
 
-    /// OpenAI API key
-    #[arg(long, env = "OPENAI_API_KEY")]
+    #[arg(long, env = "OPENAI_API_KEY", help = "OpenAI API key")]
     api_key: Option<String>,
 
-    /// Model name for OpenAI-compatible API
-    #[arg(long, env = "OPENAI_MODEL")]
+    #[arg(
+        long,
+        env = "OPENAI_MODEL",
+        help = "Model name for OpenAI-compatible API"
+    )]
     model: Option<String>,
 
-    /// Translation text color
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help = "Translation text color")]
     color: Option<ColorOption>,
 
-    /// Config file path
-    #[arg(short, long)]
+    #[arg(short, long, help = "Config file path")]
     config: Option<PathBuf>,
 
-    /// Verbose output
-    #[arg(short, long, action = clap::ArgAction::Count)]
+    #[arg(short, long, action = clap::ArgAction::Count, help = "Verbose output")]
     verbose: u8,
 
-    /// Translate only specific pages (e.g., "1-5" or "1,3,5")
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Translate only specific pages (e.g., \"1-5\" or \"1,3,5\")"
+    )]
     pages: Option<String>,
 
-    /// Maximum concurrent page translations (clamped to 1..=16)
-    #[arg(long, default_value_t = DEFAULT_CONCURRENCY)]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_CONCURRENCY,
+        help = "Maximum concurrent page translations (clamped to 1..=16)"
+    )]
     concurrency: usize,
 
-    /// Disable caching
-    #[arg(long)]
+    #[arg(long, help = "Disable caching")]
     no_cache: bool,
+}
+
+async fn spawn_blocking_traced<F, R>(work: F) -> std::result::Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, move || {
+            let result = {
+                let _entered = span.enter();
+                work()
+            };
+            drop(span);
+            result
+        })
+    })
+    .await
 }
 
 fn parse_page_range(pages: &str, doc: &PdfDocument) -> Result<Vec<PageIndex>> {
@@ -290,7 +394,6 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("Failed to create temporary output in {}", parent.display()))?;
 
     let staged = (|| -> Result<()> {
-        // Preserve existing destination permissions across atomic replacement.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -320,7 +423,7 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn load_config(args: &Args) -> Result<AppConfig> {
+fn load_config(args: &Args, dotenv: &DotEnv) -> Result<AppConfig> {
     let mut config = if let Some(config_path) = &args.config {
         AppConfig::from_file(config_path).context("Failed to load config file")?
     } else {
@@ -336,14 +439,27 @@ fn load_config(args: &Args) -> Result<AppConfig> {
     if let Some(color) = args.color {
         config.text_color = color.into();
     }
-    if let Some(api_base) = args.api_base.as_deref() {
-        config.translator.api_base = api_base.to_string();
+    if let Some(api_base) = args.api_base.clone().or_else(|| {
+        dotenv
+            .get_env("OPENAI_API_BASE")
+            .filter(|value| !value.trim().is_empty())
+    }) {
+        config.translator.api_base = api_base;
     }
-    if let Some(api_key) = args.api_key.as_deref() {
-        config.translator.api_key = Some(api_key.to_string());
+    if let Some(api_key) = args
+        .api_key
+        .clone()
+        .or_else(|| dotenv.get_env("OPENAI_API_KEY"))
+        && let Some(validated) = ApiKey::parse(&api_key).context("Invalid OPENAI_API_KEY")?
+    {
+        config.translator.api_key = Some(validated.as_str().to_owned());
     }
-    if let Some(model) = args.model.as_deref() {
-        config.translator.model = model.to_string();
+    if let Some(model) = args.model.clone().or_else(|| {
+        dotenv
+            .get_env("OPENAI_MODEL")
+            .filter(|value| !value.trim().is_empty())
+    }) {
+        config.translator.model = model;
     }
     if args.no_cache {
         config.cache.memory_enabled = false;
@@ -356,16 +472,14 @@ fn load_config(args: &Args) -> Result<AppConfig> {
 fn build_translator(config: &AppConfig) -> Result<Arc<PdfTranslator>> {
     let font_registry =
         FontRegistry::from_config(config).context("Failed to initialize font registry")?;
-    // Validate the target language before creating cache directories or clients.
     font_registry
         .validate_target_language(&config.target_lang)
         .context("Failed to initialize translator")?;
-    let http_client =
-        OpenAiTranslator::build_http_client().context("Failed to initialize HTTP client")?;
+    let http_client = PooledHttpClient::new().context("Failed to initialize HTTP client")?;
     let cache =
         TranslationCache::new(&config.cache).context("Failed to initialize translation cache")?;
-    let translator = PdfTranslator::with_client_cache_and_registry(
-        http_client,
+    let translator = PdfTranslator::with_pooled_client_cache_and_registry(
+        &http_client,
         config.clone(),
         cache,
         font_registry,
@@ -379,84 +493,57 @@ async fn translate_pages(
     doc: PdfDocument,
     pages: &[PageIndex],
     concurrency: PageConcurrency,
-    cache_policy: CachePolicy,
-    pb: &ProgressBar,
+    mode: TranslateMode,
+    progress: &mut CliProgress,
 ) -> Result<TranslationSummary> {
-    let semaphore = Arc::new(Semaphore::new(concurrency.get()));
-    let mut join_set: JoinSet<Result<(usize, TranslatedPage)>> = JoinSet::new();
     let mut ordered_pages: Vec<Option<Vec<u8>>> = vec![None; pages.len()];
-    let mut fallback_pages = Vec::new();
-    let mut pending = pages.iter().copied().enumerate();
+    let mut fallback_pages: Vec<PageIndex> = Vec::new();
 
-    loop {
-        while join_set.len() < concurrency.get() {
-            let Some((slot, page_index)) = pending.next() else {
-                break;
-            };
-            let permit = Arc::clone(&semaphore)
-                .acquire_owned()
-                .await
-                .context("Translation concurrency semaphore closed unexpectedly")?;
+    let mut translation_stream = stream::iter(pages.iter().copied().enumerate())
+        .map(|(slot, page_index)| {
             let translator = Arc::clone(&translator);
             let doc = doc.clone();
             let display_page = page_index.as_usize() + 1;
-            let page_span = info_span!("translate_page", page = display_page, slot);
+            let page_span = info_span!("cli_translate_page", page = display_page, slot);
 
-            join_set.spawn(
-                async move {
-                    let translated = match cache_policy {
-                        CachePolicy::Enabled => translator.translate_page(&doc, page_index).await,
-                        CachePolicy::Disabled => {
-                            translator
-                                .translate_page_force(&doc, page_index, true)
-                                .await
-                        }
-                    }
-                    .with_context(|| format!("Failed to translate page {display_page}"));
-                    drop(permit);
-                    translated.map(|page| (slot, page))
-                }
-                .instrument(page_span),
-            );
-        }
-
-        let Some(joined) = join_set.join_next().await else {
-            break;
-        };
-
-        match joined {
-            Ok(Ok((slot, translated))) => {
-                let display_page = pages[slot].as_usize() + 1;
-                match translated.outcome {
-                    PageOutcome::Translated => {
-                        if translated.from_cache {
-                            pb.println(format!("Page {display_page} (cached)"));
-                        }
-                    }
-                    PageOutcome::FallbackOriginal => {
-                        fallback_pages.push(display_page);
-                        warn!(
-                            page = display_page,
-                            "Overlay rendering failed; kept untranslated original page"
-                        );
-                        pb.println(format!(
-                            "Warning: page {display_page} overlay failed; kept untranslated original page"
-                        ));
-                    }
-                }
-                debug_assert!(ordered_pages[slot].is_none());
-                ordered_pages[slot] = Some(translated.pdf_bytes);
-                pb.inc(1);
+            async move {
+                let translated = translator
+                    .translate_page_with_mode(&doc, page_index, mode)
+                    .await
+                    .with_context(|| format!("Failed to translate page {display_page}"))?;
+                Ok::<_, anyhow::Error>((slot, translated))
             }
-            Ok(Err(error)) => {
-                join_set.abort_all();
-                return Err(error);
+            .instrument(page_span)
+        })
+        .buffer_unordered(concurrency.get());
+
+    while let Some(item) = translation_stream.next().await {
+        let (slot, translated) = item?;
+        let page_index = pages[slot];
+        let display_page = page_index.as_usize() + 1;
+        match translated.outcome {
+            PageOutcome::Translated {
+                source: TranslationSource::Cached,
+            } => {
+                progress.println(&format!("Page {display_page} (cached)"));
             }
-            Err(join_error) => {
-                join_set.abort_all();
-                return Err(join_error).context("Page translation task failed");
+            PageOutcome::Translated {
+                source: TranslationSource::Fresh,
+            } => {}
+            PageOutcome::FallbackOriginal => {
+                fallback_pages.push(page_index);
+                warn!(
+                    page = display_page,
+                    "Overlay rendering failed; kept untranslated original page"
+                );
+                progress.println(&format!(
+                    "Warning: page {display_page} overlay failed; kept untranslated original page"
+                ));
             }
         }
+        debug_assert!(ordered_pages[slot].is_none());
+        ordered_pages[slot] = Some(translated.pdf_bytes);
+        progress.inc();
     }
 
     fallback_pages.sort_unstable();
@@ -479,22 +566,20 @@ async fn translate_pages(
     })
 }
 
-fn format_page_list(pages: &[usize]) -> String {
+fn format_page_list(pages: &[PageIndex]) -> String {
     let mut formatted = String::new();
     for (index, page) in pages.iter().enumerate() {
         if index > 0 {
             formatted.push_str(", ");
         }
-        let _ = write!(formatted, "{page}");
+        let _ = write!(formatted, "{}", page.as_usize() + 1);
     }
     formatted
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Load .env before clap parses env-backed flags so process env > .env > config.
-    dotenvy::dotenv().ok();
-
+    let dotenv = DotEnv::load_cwd();
     let args = Args::parse();
 
     let log_level = match args.verbose {
@@ -504,7 +589,7 @@ async fn main() -> Result<()> {
         _ => Level::TRACE,
     };
 
-    let otlp = pdf_translator_core::init_otlp_from_env("pdf-translate")
+    let otlp = init_otlp_from_env_with_dotenv("pdf-translate", &dotenv)
         .context("Failed to initialize OTLP telemetry")?;
     let (otlp_layer, otlp_guard) = match otlp {
         Some((layer, guard)) => (Some(layer), Some(guard)),
@@ -525,14 +610,14 @@ async fn main() -> Result<()> {
         .with(otlp_layer.map(|layer| layer.with_filter(otlp_level)))
         .init();
 
-    let run_result = run_cli(args).await;
+    let run_result = run_cli(args, &dotenv).await;
     if let Some(guard) = otlp_guard {
         guard.shutdown().await;
     }
     run_result
 }
 
-async fn run_cli(args: Args) -> Result<()> {
+async fn run_cli(args: Args, dotenv: &DotEnv) -> Result<()> {
     let concurrency = PageConcurrency::clamped(args.concurrency);
     if concurrency.get() != args.concurrency {
         warn!(
@@ -544,15 +629,13 @@ async fn run_cli(args: Args) -> Result<()> {
         );
     }
 
-    let cache_policy = if args.no_cache {
-        CachePolicy::Disabled
+    let translate_mode = if args.no_cache {
+        TranslateMode::ForceRefresh
     } else {
-        CachePolicy::Enabled
+        TranslateMode::Cached
     };
 
-    let config = load_config(&args)?;
-
-    // Core validation runs before touching the input PDF or translation API.
+    let config = load_config(&args, dotenv)?;
     let translator = build_translator(&config)?;
 
     let output_path = resolved_output_path(&args.input, args.output, &config.target_lang);
@@ -596,20 +679,22 @@ async fn run_cli(args: Args) -> Result<()> {
             concurrency.get()
         );
 
-        let pb = ProgressBar::new(u64::try_from(pages.len()).unwrap_or(u64::MAX));
-        if let Ok(style) = ProgressStyle::default_bar().template(
-            "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta})",
-        ) {
-            pb.set_style(style.progress_chars("#>-"));
-        }
+        let mut progress = CliProgress::new(pages.len());
 
-        let summary =
-            translate_pages(translator, doc, &pages, concurrency, cache_policy, &pb).await?;
+        let summary = translate_pages(
+            translator,
+            doc,
+            &pages,
+            concurrency,
+            translate_mode,
+            &mut progress,
+        )
+        .await?;
 
         if summary.fallback_pages.is_empty() {
-            pb.finish_with_message("Translation complete");
+            progress.finish("Translation complete");
         } else {
-            pb.finish_with_message(format!(
+            progress.finish(&format!(
                 "Completed with {} untranslated fallback page(s)",
                 summary.fallback_pages.len()
             ));
@@ -617,18 +702,23 @@ async fn run_cli(args: Args) -> Result<()> {
 
         let page_count = summary.pdf_pages.len();
         let pages_to_combine = summary.pdf_pages;
-        let output_bytes = tokio::task::spawn_blocking(move || combine_pdfs(&pages_to_combine))
+        let output_bytes = spawn_blocking_traced(move || combine_pdfs(&pages_to_combine))
             .instrument(info_span!("combine_pdf", pages = page_count))
             .await
             .context("PDF combine worker failed")?
             .context("Failed to combine translated pages")?;
 
+        let write_span = info_span!(
+            "write_output",
+            path = %output_path.display(),
+            bytes = output_bytes.len(),
+        );
         let write_path = output_path.clone();
-        tokio::task::spawn_blocking(move || write_atomic(&write_path, &output_bytes))
+        spawn_blocking_traced(move || write_atomic(&write_path, &output_bytes))
+            .instrument(write_span)
             .await
             .context("Output persistence worker failed")??;
 
-        // CLI output is intentional.
         #[allow(clippy::print_stdout)]
         if summary.fallback_pages.is_empty() {
             println!("Translated PDF saved to: {}", output_path.display());

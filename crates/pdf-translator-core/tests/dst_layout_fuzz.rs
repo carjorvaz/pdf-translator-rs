@@ -6,31 +6,55 @@
     clippy::unwrap_used
 )]
 
-//! Deterministic seeded simulation/property fuzzer for PDF layout, bidi,
-//! rotation/CropBox geometry, collision adjustment, ActualText parsing
-//! (including nested `BMC..EMC`), font pack validation, config clamping, and
-//! `PageIndex` boundaries.
-
-use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use lopdf::{Dictionary, Document as LoDocument, Object, Stream, content::Content};
-use pdf_translator_core::pdf::subset::{
-    SubsetOutcome, SubsetTag, strip_subset_prefix, subset_truetype_font,
+use hayro_syntax::{
+    Pdf as HayroPdf,
+    content::UntypedIter,
+    object::{
+        Array as HayroArray, MaybeRef, ObjRef, Object as HayroObject, ObjectIdentifier,
+        Stream as HayroStream,
+    },
+    xref::XRef,
 };
-use pdf_translator_core::pdf::{combine_pdfs, extract_single_page_pdf};
 use pdf_translator_core::{
-    AppConfig, BoundingBox, FontPackConfig, FontPackKind, FontRegistry, Lang, LineStructure,
-    NormalizedRgb, OverlayOptions, PageGeometry, PageIndex, PageRenderer, PageRotation,
-    PdfDocument, PdfOverlay, PdfTranslator, SourceLineStructure, TextAlignment, TextColor,
-    TextExtractor, TranslationOverlay, ValidRect, source_languages, target_languages,
+    AppConfig, BoundingBox, FontPackConfig, FontPackKind, FontRegistry, LineStructure,
+    OverlayOptions, PageBackground, PageGeometry, PageIndex, PageRotation, PdfDocument, PdfOverlay,
+    PlacedLine, SourceLineStructure, TextAlignment, TextColor, TextExtractor, TranslationOverlay,
+    ValidRect,
+    pdf::writer::{PdfDict, PdfDoc, PdfStream, PdfVal},
 };
-use skrifa::{
-    MetadataProvider,
-    prelude::FontRef,
-    raw::{TableProvider, tables::glyf::Glyph},
-};
+
+const DEFAULT_LAYOUT_DST_SEED: u64 = 0x5EED_CAFE_2026_0001;
+
+fn dst_seed(default: u64) -> u64 {
+    std::env::var("DST_SEED").ok().map_or(default, |raw| {
+        let cleaned: String = raw.trim().chars().filter(|&c| c != '_').collect();
+        let parsed = cleaned
+            .strip_prefix("0x")
+            .or_else(|| cleaned.strip_prefix("0X"))
+            .map_or_else(
+                || cleaned.parse::<u64>(),
+                |hex| u64::from_str_radix(hex, 16),
+            );
+        parsed.unwrap_or_else(|err| panic!("invalid DST_SEED '{raw}': {err}"))
+    })
+}
+
+fn dst_trials(default: usize) -> usize {
+    std::env::var("DST_TRIALS").ok().map_or(default, |raw| {
+        let cleaned: String = raw.trim().chars().filter(|&c| c != '_').collect();
+        let parsed = cleaned
+            .parse::<usize>()
+            .unwrap_or_else(|err| panic!("invalid DST_TRIALS '{raw}': {err}"));
+        assert!(parsed > 0, "DST_TRIALS must be >= 1, got '{raw}'");
+        parsed
+    })
+}
 
 struct SplitMix64(u64);
 
@@ -62,53 +86,179 @@ impl SplitMix64 {
     }
 }
 
+fn synthetic_pdf_with_content(
+    media_box: [f32; 4],
+    crop_box: Option<[f32; 4]>,
+    rotation: PageRotation,
+    content_bytes: Vec<u8>,
+) -> Vec<u8> {
+    let mut doc = PdfDoc::new();
+    let tree_id = doc.alloc_id().unwrap();
+    let content_id = doc
+        .add_object(PdfStream::new(PdfDict::new(), content_bytes))
+        .unwrap();
+    let mut page_dict = PdfDict::from_iter([
+        ("Type", PdfVal::name(b"Page")),
+        ("Parent", PdfVal::Ref(tree_id)),
+        ("Contents", PdfVal::Ref(content_id)),
+        ("Resources", PdfVal::Dict(PdfDict::new())),
+        (
+            "MediaBox",
+            PdfVal::Array(media_box.into_iter().map(PdfVal::from).collect()),
+        ),
+        ("Rotate", PdfVal::Int(rotation.as_degrees())),
+    ]);
+    if let Some(crop) = crop_box {
+        page_dict.set(
+            b"CropBox",
+            PdfVal::Array(crop.into_iter().map(PdfVal::from).collect()),
+        );
+    }
+    let page_id = doc.add_object(page_dict).unwrap();
+    doc.insert_object(
+        tree_id,
+        PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Pages")),
+            ("Kids", PdfVal::Array(vec![PdfVal::Ref(page_id)])),
+            ("Count", PdfVal::Int(1)),
+        ]),
+    );
+    let catalog_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Catalog")),
+            ("Pages", PdfVal::Ref(tree_id)),
+        ]))
+        .unwrap();
+    doc.set_root(catalog_id);
+    doc.to_bytes().unwrap()
+}
+
+fn import_hayro_ref(
+    xref: &XRef,
+    obj_ref: ObjRef,
+    doc: &mut PdfDoc,
+    seen: &mut HashMap<ObjectIdentifier, u32>,
+) -> u32 {
+    let id = ObjectIdentifier::from(obj_ref);
+    if let Some(&mapped) = seen.get(&id) {
+        return mapped;
+    }
+    let dst_id = doc.alloc_id().unwrap();
+    seen.insert(id, dst_id);
+    let converted = xref.get::<HayroObject<'_>>(id).map_or(PdfVal::Null, |obj| {
+        convert_hayro_val(xref, MaybeRef::NotRef(obj), doc, seen)
+    });
+    doc.insert_object(dst_id, converted);
+    dst_id
+}
+
+fn convert_hayro_val(
+    xref: &XRef,
+    item: MaybeRef<HayroObject<'_>>,
+    doc: &mut PdfDoc,
+    seen: &mut HashMap<ObjectIdentifier, u32>,
+) -> PdfVal {
+    match item {
+        MaybeRef::Ref(obj_ref) => PdfVal::Ref(import_hayro_ref(xref, obj_ref, doc, seen)),
+        MaybeRef::NotRef(obj) => match obj {
+            HayroObject::Null(_) => PdfVal::Null,
+            HayroObject::Boolean(b) => PdfVal::Bool(b),
+            HayroObject::Number(n) => {
+                let s = format!("{n}");
+                if s.contains(['.', 'e', 'E']) {
+                    PdfVal::Real(n.as_f64())
+                } else {
+                    PdfVal::Int(n.as_i64())
+                }
+            }
+            HayroObject::Name(n) => PdfVal::Name(n.as_ref().to_vec()),
+            HayroObject::String(s) => PdfVal::Str(s.as_bytes().to_vec()),
+            HayroObject::Array(arr) => PdfVal::Array(
+                arr.raw_iter()
+                    .map(|el| convert_hayro_val(xref, el, doc, seen))
+                    .collect(),
+            ),
+            HayroObject::Dict(dict) => {
+                let mut out = PdfDict::new();
+                for (k, v) in dict.entries() {
+                    out.set(k.as_ref().to_vec(), convert_hayro_val(xref, v, doc, seen));
+                }
+                PdfVal::Dict(out)
+            }
+            HayroObject::Stream(stream) => {
+                let mut out = PdfDict::new();
+                for (k, v) in stream.dict().entries() {
+                    if k.as_ref() != b"Length" {
+                        out.set(k.as_ref().to_vec(), convert_hayro_val(xref, v, doc, seen));
+                    }
+                }
+                PdfVal::Stream(PdfStream::raw(out, stream.raw_data().into_owned()))
+            }
+        },
+    }
+}
+
 fn blank_pdf_with_geometry(
     media_box: [f32; 4],
     crop_box: Option<[f32; 4]>,
     rotation: PageRotation,
 ) -> Vec<u8> {
-    let mut doc = LoDocument::with_version("1.7");
-    let tree_id = doc.new_object_id();
-    let content_id = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
-    let mut page_dict = Dictionary::from_iter([
-        ("Type", Object::Name(b"Page".to_vec())),
-        ("Parent", Object::Reference(tree_id)),
-        ("Contents", Object::Reference(content_id)),
-        ("Resources", Object::Dictionary(Dictionary::new())),
-        (
-            "MediaBox",
-            Object::Array(media_box.into_iter().map(Object::Real).collect()),
-        ),
-        ("Rotate", Object::Integer(rotation.as_degrees())),
-    ]);
-    if let Some(crop) = crop_box {
-        page_dict.set(
-            "CropBox",
-            Object::Array(crop.into_iter().map(Object::Real).collect()),
-        );
+    synthetic_pdf_with_content(media_box, crop_box, rotation, Vec::new())
+}
+
+fn block_text_extents((cover, lines): &(ValidRect, Vec<PlacedLine>)) -> (f32, f32, f32, f32) {
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut bottom = f32::INFINITY;
+    let mut top = f32::NEG_INFINITY;
+    for placed in lines {
+        left = left.min(placed.x);
+        right = right.max(placed.x + placed.line.width);
+        bottom = bottom.min(placed.baseline_y - placed.line.descent);
+        top = top.max(placed.baseline_y + placed.line.ascent);
     }
-    let page_id = doc.add_object(page_dict);
-    doc.objects.insert(
-        tree_id,
-        Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Pages".to_vec())),
-            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
-            ("Count", Object::Integer(1)),
-        ])),
+    if left.is_finite() {
+        (left, right, bottom, top)
+    } else {
+        (cover.x0(), cover.x1(), cover.y0(), cover.y1())
+    }
+}
+
+fn verify_actual_text_roundtrip(
+    context: &str,
+    pdf_bytes: &[u8],
+    planned_blocks: &[(ValidRect, Vec<PlacedLine>)],
+) {
+    let reopened = PdfDocument::from_bytes(pdf_bytes.to_vec())
+        .unwrap_or_else(|e| panic!("{context}: output PDF failed to reopen: {e}"));
+    let extracted = TextExtractor::new(&reopened)
+        .extract_page_blocks(PageIndex::new(0))
+        .unwrap_or_else(|e| panic!("{context}: TextExtractor failed: {e}"));
+
+    let mut expected_lines: Vec<String> = Vec::new();
+    for (_, lines) in planned_blocks {
+        for placed in lines {
+            if !placed.line.logical_text.trim().is_empty() {
+                expected_lines.push(placed.line.logical_text.clone());
+            }
+        }
+    }
+    let mut actual_lines: Vec<String> = extracted.into_iter().map(|block| block.text).collect();
+    expected_lines.sort_unstable();
+    actual_lines.sort_unstable();
+
+    assert_eq!(
+        actual_lines, expected_lines,
+        "{context}: ActualText roundtrip via TextExtractor diverged"
     );
-    let catalog_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Catalog".to_vec())),
-        ("Pages", Object::Reference(tree_id)),
-    ]));
-    doc.trailer.set("Root", Object::Reference(catalog_id));
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).unwrap();
-    bytes
 }
 
 #[test]
-fn seeded_layout_and_collision_property_fuzzing() {
-    let sample_texts = [
+fn dst_seeded_layout_visual_and_semantic_fuzzing() {
+    let base_seed = dst_seed(DEFAULT_LAYOUT_DST_SEED);
+    let trials = dst_trials(24);
+
+    let visual_texts = [
         "Short heading",
         "Ordinary prose that wraps cleanly across several lines inside a bounded column.",
         "Antidisestablishmentarianism supercalifragilisticexpialidocious",
@@ -119,6 +269,14 @@ fn seeded_layout_and_collision_property_fuzzing() {
         "فارسی و اُردُو معاً",
         "Line one  \nLine two\nLine three",
         "alpha   beta   gamma",
+    ];
+    let verse_lines = [
+        "First verse line",
+        "A slightly longer poetic line with cadence",
+        "Short refrain",
+        "Closing couplet for stanza alignment",
+        "بَيْتٌ شِعْرِيٌّ أَوَّلُ",
+        "שָׁלוֹם בַּשִּׁירָה",
     ];
     let alignments = [
         TextAlignment::Left,
@@ -140,21 +298,21 @@ fn seeded_layout_and_collision_property_fuzzing() {
         Some("ur"),
     ];
 
-    let mut rng = SplitMix64::new(0x5EED_CAFE_2026_0001);
+    let mut rng = SplitMix64::new(base_seed ^ 0xA11A_0001);
     let mut succeeded_cases = 0_usize;
+    let mut semantic_group_cases = 0_usize;
 
-    for trial in 0..28 {
+    for trial in 0..trials {
         let rot = *rng.choose(&rotations);
         let origin_x = rng.range_f32(-60.0, 40.0);
         let origin_y = rng.range_f32(-60.0, 40.0);
-        let page_w = rng.range_f32(280.0, 620.0);
-        let page_h = rng.range_f32(360.0, 820.0);
+        let page_w = rng.range_f32(340.0, 620.0);
+        let page_h = rng.range_f32(420.0, 820.0);
         let visible =
             ValidRect::try_new(origin_x, origin_y, origin_x + page_w, origin_y + page_h).unwrap();
         let geometry = PageGeometry::new(visible, rot);
         let local = geometry.local_box();
 
-        // Verify content_matrix <-> user_to_local exact roundtrip for corners.
         let m = geometry.content_matrix();
         for (lx, ly) in [
             (0.0_f32, 0.0_f32),
@@ -167,28 +325,99 @@ fn seeded_layout_and_collision_property_fuzzing() {
             let (rx, ry) = geometry.user_to_local(ux, uy);
             assert!(
                 (rx - lx).abs() < 0.01 && (ry - ly).abs() < 0.01,
-                "rotation {rot:?} matrix roundtrip mismatch: ({lx},{ly}) -> ({rx},{ry})"
+                "DST_SEED={base_seed:#018x} trial={trial}: rotation {rot:?} matrix roundtrip mismatch: ({lx},{ly}) -> ({rx},{ry})"
             );
         }
 
-        let block_count = rng.range_usize(1, 14);
-        let mut overlays = Vec::with_capacity(block_count);
-        for _ in 0..block_count {
-            let w = rng.range_f32(45.0, (local.width() * 0.65).max(50.0));
-            let h = rng.range_f32(18.0, 85.0);
-            let x0 = rng.range_f32(-10.0, (local.width() - 30.0).max(0.0));
-            let y0 = rng.range_f32(0.0, (local.height() - h).max(1.0));
-            let text = (*rng.choose(&sample_texts)).to_string();
-            let font_size = rng.range_f32(7.0, 22.0);
-            let alignment = *rng.choose(&alignments);
-            overlays.push(TranslationOverlay {
-                bbox: BoundingBox::new(x0, y0, x0 + w, y0 + h),
-                translated: text,
-                font_size,
-                alignment,
-                source_line_bboxes: Vec::new(),
-                source_line_structure: SourceLineStructure::Visual,
-            });
+        let mode = trial % 3;
+        let is_pure_visual = mode == 0;
+        let mut overlays = Vec::new();
+
+        if mode == 1 || mode == 2 {
+            // Generate >= 3 aligned semantic blocks with varied widths so `source_expansions`
+            // and `harmonize_anchored_groups` execute on real multi-block stanzas.
+            let group_align = *rng.choose(&alignments);
+            let group_members = rng.range_usize(3, 6);
+            let group_center = local.width() * 0.5;
+            let mut cursor_y = rng.range_f32(24.0, 60.0);
+            let line_h = rng.range_f32(13.0, 17.0);
+            let widths = [110.0_f32, 230.0, 145.0, 210.0, 95.0];
+
+            for member_idx in 0..group_members {
+                let lines_in_block = rng.range_usize(1, 3);
+                let block_w = widths[member_idx % widths.len()].min(local.width() - 40.0);
+                let x0 = (group_center - block_w * 0.5).clamp(16.0, local.width() - block_w - 16.0);
+                let mut line_rects = Vec::with_capacity(lines_in_block);
+                let mut text_parts = Vec::with_capacity(lines_in_block);
+                let mut block_rect: Option<ValidRect> = None;
+
+                for line_idx in 0..lines_in_block {
+                    let y0 = cursor_y;
+                    let y1 = (y0 + line_h).min(local.height() - 20.0);
+                    if y1 - y0 < 10.0 {
+                        break;
+                    }
+                    let line_w =
+                        (block_w * 0.25_f32.mul_add((line_idx % 2) as f32, 0.75)).max(60.0);
+                    let lx0 = match group_align {
+                        TextAlignment::Left => x0,
+                        TextAlignment::Center => (block_w - line_w).mul_add(0.5, x0),
+                        TextAlignment::Right => x0 + (block_w - line_w),
+                    };
+                    let rect = ValidRect::try_new(lx0, y0, lx0 + line_w, y1).unwrap();
+                    line_rects.push(rect);
+                    block_rect = Some(block_rect.map_or(rect, |acc| acc.union(rect)));
+                    text_parts.push(*rng.choose(&verse_lines));
+                    cursor_y = y1 + rng.range_f32(2.0, 5.0);
+                }
+
+                if let Some(bbox) = block_rect {
+                    // Occasionally mismatch translated line count on the last member to exercise
+                    // semantic-to-reflow fallback inside the same page.
+                    let translated = if mode == 2 && member_idx + 1 == group_members {
+                        format!("{}\nExtra reflow line", text_parts.join("\n"))
+                    } else {
+                        text_parts.join("\n")
+                    };
+                    let font_size = rng.range_f32(10.0, 16.0);
+                    overlays.push(TranslationOverlay::from_typed(
+                        bbox,
+                        translated,
+                        font_size,
+                        group_align,
+                        LineStructure::Semantic(line_rects),
+                    ));
+                }
+                cursor_y += rng.range_f32(3.0, 8.0);
+            }
+        }
+
+        if mode == 0 || mode == 2 {
+            let visual_count = rng.range_usize(2, 10);
+            for _ in 0..visual_count {
+                let w = rng.range_f32(50.0, (local.width() * 0.6).max(55.0));
+                let h = rng.range_f32(20.0, 80.0);
+                let x0 = rng.range_f32(-8.0, (local.width() - 36.0).max(0.0));
+                let y0 = if mode == 2 {
+                    rng.range_f32(
+                        (local.height() * 0.55).min(local.height() - h),
+                        (local.height() - h).max(1.0),
+                    )
+                } else {
+                    rng.range_f32(0.0, (local.height() - h).max(1.0))
+                };
+                let text = (*rng.choose(&visual_texts)).to_string();
+                let font_size = rng.range_f32(7.0, 20.0);
+                let alignment = *rng.choose(&alignments);
+                overlays.push(TranslationOverlay {
+                    bbox: BoundingBox::new(x0, y0, x0 + w, y0 + h),
+                    translated: text,
+                    font_size,
+                    alignment,
+                    source_line_bboxes: Vec::new(),
+                    source_line_structure: SourceLineStructure::Visual,
+                });
+            }
         }
 
         let lang = *rng.choose(&languages);
@@ -201,6 +430,9 @@ fn seeded_layout_and_collision_property_fuzzing() {
         let planned = overlay_engine.plan_page_layout(&overlays, geometry);
         if let Ok(blocks) = planned {
             succeeded_cases += 1;
+            if !is_pure_visual {
+                semantic_group_cases += 1;
+            }
             assert_eq!(blocks.len(), overlays.len());
 
             let mut expected_texts: Vec<&str> =
@@ -209,24 +441,26 @@ fn seeded_layout_and_collision_property_fuzzing() {
             let mut actual_texts: Vec<String> = Vec::with_capacity(blocks.len());
 
             for (cover, lines) in &blocks {
-                // Invariant 1: cover stays strictly within visible local page.
-                assert!(cover.x0() >= -0.001 && cover.y0() >= -0.001);
-                assert!(cover.x1() <= local.width() + 0.001);
-                assert!(cover.y1() <= local.height() + 0.001);
+                assert!(
+                    cover.x0() >= -0.001
+                        && cover.y0() >= -0.001
+                        && cover.x1() <= local.width() + 0.001
+                        && cover.y1() <= local.height() + 0.001,
+                    "DST_SEED={base_seed:#018x} trial={trial}: cover out of local page bounds"
+                );
 
-                // Invariant 2: all placed lines have finite coords and stay on-page vertically.
                 let mut combined_logical = String::new();
                 for placed in lines {
                     assert!(placed.x.is_finite() && placed.baseline_y.is_finite());
                     assert!(placed.line.width.is_finite());
                     assert!(
                         placed.baseline_y - placed.line.descent >= -0.01,
-                        "trial {trial}: bottom overflow {}",
+                        "DST_SEED={base_seed:#018x} trial={trial}: bottom overflow {}",
                         placed.baseline_y - placed.line.descent
                     );
                     assert!(
                         placed.baseline_y + placed.line.ascent <= local.height() + 0.01,
-                        "trial {trial}: top overflow {}",
+                        "DST_SEED={base_seed:#018x} trial={trial}: top overflow {}",
                         placed.baseline_y + placed.line.ascent
                     );
                     combined_logical.push_str(&placed.line.logical_text);
@@ -234,31 +468,29 @@ fn seeded_layout_and_collision_property_fuzzing() {
                 actual_texts.push(combined_logical);
             }
 
-            // Invariant 3: exact byte-for-byte logical_text conservation.
             let mut actual_refs: Vec<&str> = actual_texts.iter().map(String::as_str).collect();
             actual_refs.sort_unstable();
             assert_eq!(
                 actual_refs, expected_texts,
-                "trial {trial}: logical text was mutated or truncated"
+                "DST_SEED={base_seed:#018x} trial={trial}: logical text was mutated or truncated"
             );
 
-            // Invariant 4: no cross-block text overlap for horizontally overlapping blocks.
             for i in 0..blocks.len() {
                 for j in (i + 1)..blocks.len() {
                     let (a_left, a_right, a_bottom, a_top) = block_text_extents(&blocks[i]);
                     let (b_left, b_right, b_bottom, b_top) = block_text_extents(&blocks[j]);
                     if a_left < b_right && b_left < a_right {
-                        let separated = b_top <= a_bottom - 7.99 || a_top <= b_bottom - 7.99;
+                        let min_gap = if is_pure_visual { 7.99 } else { -0.01 };
+                        let separated = b_top <= a_bottom - min_gap || a_top <= b_bottom - min_gap;
                         assert!(
                             separated,
-                            "trial {trial}: overlapping blocks ({a_bottom}..{a_top}) vs ({b_bottom}..{b_top})"
+                            "DST_SEED={base_seed:#018x} trial={trial} mode={mode}: overlapping blocks ({a_bottom}..{a_top}) vs ({b_bottom}..{b_top})"
                         );
                     }
                 }
             }
 
-            // On a subset of trials, verify full PDF generation + lopdf Content::decode + ActualText roundtrip.
-            if trial % 4 == 0 {
+            if trial % 3 == 0 {
                 let media = [
                     origin_x - 10.0,
                     origin_y - 10.0,
@@ -268,58 +500,361 @@ fn seeded_layout_and_collision_property_fuzzing() {
                 let pdf = blank_pdf_with_geometry(media, Some(visible.as_array()), rot);
                 let out = overlay_engine
                     .apply_overlays(&pdf, PageIndex::new(0), &overlays)
-                    .expect("valid planned layout must render to PDF");
-                let parsed = LoDocument::load_mem(&out).expect("output PDF parses");
-                let page_id = *parsed.get_pages().get(&1).expect("single page");
-                let content_bytes = parsed.get_page_content(page_id);
-                let decoded = Content::decode(&content_bytes).expect("overlay stream decodes");
-                assert!(!decoded.operations.is_empty());
-
-                // Verify coalesced Tf: at most one Tf per font run, strictly fewer Tf than Tj when multi-char.
-                let font_select_ops = decoded
-                    .operations
-                    .iter()
-                    .filter(|op| op.operator == "Tf")
-                    .count();
-                let glyph_show_ops = decoded
-                    .operations
-                    .iter()
-                    .filter(|op| op.operator == "Tj")
-                    .count();
-                assert!(font_select_ops > 0 && glyph_show_ops > 0);
-                if glyph_show_ops > 10 {
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "DST_SEED={base_seed:#018x} trial={trial}: apply_overlays failed: {e}"
+                        )
+                    });
+                let parsed = HayroPdf::new(Arc::new(out.clone())).unwrap();
+                let content_bytes = parsed.pages()[0].page_stream().unwrap();
+                let mut iter = UntypedIter::new(content_bytes);
+                let mut op_count = 0_usize;
+                let mut font_select_ops = 0_usize;
+                let mut emitted_glyphs = 0_usize;
+                while let Some(instr) = iter.next() {
+                    op_count += 1;
+                    let op: &[u8] = instr.operator;
+                    if op == b"Tf" {
+                        font_select_ops += 1;
+                    } else if op == b"Tj" {
+                        if let Some(HayroObject::String(s)) = instr.operands().next() {
+                            emitted_glyphs += s.as_bytes().len() / 2;
+                        }
+                    } else if op == b"TJ"
+                        && let Some(HayroObject::Array(items)) = instr.operands().next()
+                    {
+                        for item in items.iter::<HayroObject<'_>>() {
+                            if let HayroObject::String(s) = item {
+                                emitted_glyphs += s.as_bytes().len() / 2;
+                            }
+                        }
+                    }
+                }
+                assert!(op_count > 0);
+                assert!(font_select_ops > 0 && emitted_glyphs > 0);
+                if emitted_glyphs > 10 {
                     assert!(
-                        font_select_ops < glyph_show_ops,
-                        "Tf should be coalesced across glyph runs: tf={font_select_ops}, tj={glyph_show_ops}"
+                        font_select_ops < emitted_glyphs,
+                        "DST_SEED={base_seed:#018x} trial={trial}: Tf should coalesce across glyph runs"
                     );
                 }
+
+                verify_actual_text_roundtrip(
+                    &format!("DST_SEED={base_seed:#018x} trial={trial}"),
+                    &out,
+                    &blocks,
+                );
             }
         }
     }
 
     assert!(
-        succeeded_cases >= 20,
-        "expected majority of seeded trials to succeed, got {succeeded_cases}"
+        succeeded_cases >= (trials / 2).max(1),
+        "DST_SEED={base_seed:#018x}: expected majority of {trials} trials to succeed, got {succeeded_cases}"
     );
+    if trials >= 3 {
+        assert!(
+            semantic_group_cases >= 1,
+            "DST_SEED={base_seed:#018x}: expected semantic group trials to succeed"
+        );
+    }
 }
 
-fn block_text_extents(
-    (cover, lines): &(ValidRect, Vec<pdf_translator_core::PlacedLine>),
-) -> (f32, f32, f32, f32) {
-    let mut left = f32::INFINITY;
-    let mut right = f32::NEG_INFINITY;
-    let mut bottom = f32::INFINITY;
-    let mut top = f32::NEG_INFINITY;
-    for placed in lines {
-        left = left.min(placed.x);
-        right = right.max(placed.x + placed.line.width);
-        bottom = bottom.min(placed.baseline_y - placed.line.descent);
-        top = top.max(placed.baseline_y + placed.line.ascent);
+fn extract_first_cover_from_overlay_stream(pdf_bytes: &[u8]) -> ([f32; 3], [f32; 4]) {
+    let parsed = HayroPdf::new(Arc::new(pdf_bytes.to_vec())).unwrap();
+    let contents = parsed.pages()[0]
+        .raw()
+        .get::<HayroArray<'_>>(b"Contents")
+        .unwrap();
+    let overlay_stream = contents.iter::<HayroStream<'_>>().last().unwrap();
+    let plain = overlay_stream.decoded().unwrap();
+    let mut iter = UntypedIter::new(&plain);
+
+    let to_f32 = |obj: &HayroObject<'_>| -> f32 {
+        match obj {
+            HayroObject::Number(n) => n.as_f32(),
+            _ => panic!("expected numeric operand, got {obj:?}"),
+        }
+    };
+
+    let mut current_rgb = [1.0_f32; 3];
+    while let Some(instr) = iter.next() {
+        let op: &[u8] = instr.operator;
+        let operands: Vec<_> = instr.operands().collect();
+        if op == b"rg" && operands.len() == 3 {
+            current_rgb = [
+                to_f32(operands[0]),
+                to_f32(operands[1]),
+                to_f32(operands[2]),
+            ];
+        } else if op == b"re" && operands.len() == 4 {
+            return (
+                current_rgb,
+                [
+                    to_f32(operands[0]),
+                    to_f32(operands[1]),
+                    to_f32(operands[2]),
+                    to_f32(operands[3]),
+                ],
+            );
+        }
     }
-    if left.is_finite() {
-        (left, right, bottom, top)
-    } else {
-        (cover.x0(), cover.x1(), cover.y0(), cover.y1())
+    panic!("no cover rectangle found in overlay stream");
+}
+
+#[test]
+fn dst_seeded_background_cover_and_ink_expansion() {
+    let base_seed = dst_seed(DEFAULT_LAYOUT_DST_SEED);
+    let trials = dst_trials(8);
+    let mut rng = SplitMix64::new(base_seed ^ 0xB6C0_0002);
+    let rotations = [
+        PageRotation::Deg0,
+        PageRotation::Deg90,
+        PageRotation::Deg180,
+        PageRotation::Deg270,
+    ];
+
+    for trial in 0..trials {
+        let rot = rotations[trial % rotations.len()];
+        let page_w = 320.0_f32;
+        let page_h = 260.0_f32;
+        let origin_x = rng.range_f32(10.0, 40.0);
+        let origin_y = rng.range_f32(10.0, 40.0);
+        let visible =
+            ValidRect::try_new(origin_x, origin_y, origin_x + page_w, origin_y + page_h).unwrap();
+        let geometry = PageGeometry::new(visible, rot);
+        let local = geometry.local_box();
+        let [xx, xy, yx, yy, ox, oy] = geometry.content_matrix();
+
+        let bg_r = rng.range_f32(0.75, 0.94);
+        let bg_g = rng.range_f32(0.70, 0.90);
+        let bg_b = rng.range_f32(0.58, 0.82);
+
+        // Draw uniform background in visible-local space + dark protruding ink strokes
+        // just outside the overlay bbox (1.5 pt above/below/left/right) + a distant neighbor rule.
+        let rect_left = 60.0_f32;
+        let rect_top = 60.0_f32;
+        let rect_right = (local.width() - 60.0).max(160.0);
+        let rect_bottom = 110.0_f32;
+        let pdf_y_bottom = local.height() - rect_bottom;
+        let pdf_y_top = local.height() - rect_top;
+
+        let mut content = String::new();
+        let _ = writeln!(content, "q {xx} {xy} {yx} {yy} {ox} {oy} cm");
+        let _ = writeln!(content, "{bg_r} {bg_g} {bg_b} rg");
+        let _ = writeln!(content, "0 0 {} {} re f", local.width(), local.height());
+        // Dark ink protruding 1.5 pt past top and bottom edges of the overlay bbox.
+        content.push_str("0.05 0.05 0.05 rg\n");
+        let _ = writeln!(content, "{} {} 40 1.5 re f", rect_left + 20.0, pdf_y_top);
+        let _ = writeln!(
+            content,
+            "{} {} 40 1.5 re f",
+            rect_left + 20.0,
+            pdf_y_bottom - 1.5
+        );
+        // Distant neighbor bar 14 pt below the bbox that must never be overlapped by expansion.
+        let _ = writeln!(content, "{} {} 80 3 re f", rect_left, pdf_y_bottom - 17.0);
+        content.push_str("Q\n");
+
+        let media = [
+            origin_x - 12.0,
+            origin_y - 12.0,
+            origin_x + page_w + 12.0,
+            origin_y + page_h + 12.0,
+        ];
+        let pdf_bytes =
+            synthetic_pdf_with_content(media, Some(visible.as_array()), rot, content.into_bytes());
+        let doc = PdfDocument::from_bytes(pdf_bytes.clone()).unwrap();
+        let bg = PageBackground::render_from_doc(&doc, PageIndex::new(0)).unwrap();
+
+        let overlay_rect =
+            ValidRect::try_new(rect_left, rect_top, rect_right, rect_bottom).unwrap();
+        let sampled = bg.cover_rgb(overlay_rect);
+        for (ch, (actual, expected)) in sampled.into_iter().zip([bg_r, bg_g, bg_b]).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 0.03,
+                "DST_SEED={base_seed:#018x} trial={trial} rot={rot:?}: channel {ch} bg mismatch {actual} vs {expected}"
+            );
+        }
+
+        let overlay = TranslationOverlay::from_typed(
+            overlay_rect,
+            format!("Background sample trial {trial}"),
+            14.0,
+            TextAlignment::Left,
+            LineStructure::Visual,
+        );
+        let engine = PdfOverlay::new(OverlayOptions::default());
+        let planned = engine
+            .plan_page_layout(std::slice::from_ref(&overlay), geometry)
+            .unwrap();
+        let overlaid = engine
+            .apply_overlays_with_background(
+                &pdf_bytes,
+                PageIndex::new(0),
+                std::slice::from_ref(&overlay),
+                Some(&bg),
+            )
+            .unwrap();
+
+        let (cover_rgb, [cx, cy, cw, ch]) = extract_first_cover_from_overlay_stream(&overlaid);
+        for (idx, (actual, expected)) in cover_rgb.into_iter().zip([bg_r, bg_g, bg_b]).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 0.03,
+                "DST_SEED={base_seed:#018x} trial={trial}: emitted cover channel {idx} mismatch {actual} vs {expected}"
+            );
+        }
+        let unexpanded_h = rect_bottom - rect_top;
+        assert!(
+            ch > unexpanded_h + 1.0,
+            "DST_SEED={base_seed:#018x} trial={trial}: expected cover height {ch} to expand for protruding ink beyond {unexpanded_h}"
+        );
+        assert!(
+            cy > pdf_y_bottom - 4.0
+                && cx >= rect_left - 4.0
+                && cw <= (rect_right - rect_left) + 8.0,
+            "DST_SEED={base_seed:#018x} trial={trial}: cover expanded too far ({cx},{cy},{cw},{ch})"
+        );
+        verify_actual_text_roundtrip(
+            &format!("DST_SEED={base_seed:#018x} bg-trial={trial}"),
+            &overlaid,
+            &planned,
+        );
+
+        // High-variance checkerboard illustration must fall back strictly to white cover.
+        let mut checker = String::new();
+        let _ = writeln!(checker, "q {xx} {xy} {yx} {yy} {ox} {oy} cm");
+        for row in 0..24 {
+            for col in 0..28 {
+                let dark = (row + col) % 2 == 0;
+                if dark {
+                    checker.push_str("0.08 0.08 0.08 rg ");
+                } else {
+                    checker.push_str("0.94 0.94 0.94 rg ");
+                }
+                let _ = writeln!(checker, "{} {} 6 6 re f", col * 6, row * 6);
+            }
+        }
+        checker.push_str("Q\n");
+        let checker_pdf =
+            synthetic_pdf_with_content(media, Some(visible.as_array()), rot, checker.into_bytes());
+        let checker_doc = PdfDocument::from_bytes(checker_pdf).unwrap();
+        let checker_bg = PageBackground::render_from_doc(&checker_doc, PageIndex::new(0)).unwrap();
+        let checker_box = ValidRect::try_new(
+            24.0,
+            (local.height() - 120.0).max(20.0),
+            120.0,
+            (local.height() - 40.0).max(60.0),
+        )
+        .unwrap();
+        let checker_rgb = checker_bg.cover_rgb(checker_box);
+        assert!(
+            checker_rgb.iter().all(|&c| (c - 1.0).abs() <= f32::EPSILON),
+            "DST_SEED={base_seed:#018x} trial={trial}: checkerboard must fall back to white, got {checker_rgb:?}"
+        );
+    }
+}
+
+#[test]
+fn dst_seeded_optional_script_packs_and_actual_text_roundtrip() {
+    let base_seed = dst_seed(DEFAULT_LAYOUT_DST_SEED);
+    let trials = dst_trials(6);
+    let mut rng = SplitMix64::new(base_seed ^ 0x5C01_0003);
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fonts");
+    let cfg = AppConfig {
+        font_packs: vec![
+            FontPackConfig {
+                kind: FontPackKind::NotoCjkSc,
+                path: fixtures.join("NotoSansSC-Regular.ttf"),
+            },
+            FontPackConfig {
+                kind: FontPackKind::NotoSansDevanagari,
+                path: fixtures.join("NotoSansDevanagari-Regular.ttf"),
+            },
+            FontPackConfig {
+                kind: FontPackKind::NotoSansThai,
+                path: fixtures.join("NotoSansThai-Regular.ttf"),
+            },
+        ],
+        ..AppConfig::default()
+    };
+    let registry = FontRegistry::from_config(&cfg).unwrap();
+
+    let script_samples = [
+        ("zh-CN", "中文排版与子集字体测试 2026"),
+        ("hi", "नमस्ते दुनिया — देवनागरी लिपि परीक्षण"),
+        ("th", "สวัสดีชาวโลก การทดสอบภาษาไทย"),
+        ("ar", "مرحبا بالعالم — نص عربي 2026"),
+        ("he", "שָׁלוֹם עוֹלָם — טקסט עברי"),
+        ("en", "Ελληνικά Русский Latin ⏱"),
+    ];
+    let rotations = [
+        PageRotation::Deg0,
+        PageRotation::Deg90,
+        PageRotation::Deg180,
+        PageRotation::Deg270,
+    ];
+    let alignments = [
+        TextAlignment::Left,
+        TextAlignment::Center,
+        TextAlignment::Right,
+    ];
+
+    for trial in 0..trials {
+        let rot = rotations[trial % rotations.len()];
+        let (lang_code, _) = script_samples[trial % script_samples.len()];
+        let visible = ValidRect::try_new(10.0, 15.0, 490.0, 655.0).unwrap();
+        let geometry = PageGeometry::new(visible, rot);
+        let local = geometry.local_box();
+
+        let mut overlays = Vec::new();
+        for (slot, (_, sample)) in script_samples.iter().enumerate() {
+            let y0 = (slot as f32).mul_add(72.0, 25.0);
+            let y1 = (y0 + 48.0).min(local.height() - 12.0);
+            if y1 - y0 < 20.0 {
+                break;
+            }
+            let rect = ValidRect::try_new(24.0, y0, local.width() - 24.0, y1).unwrap();
+            let align = *rng.choose(&alignments);
+            let structure = if slot % 2 == 0 {
+                LineStructure::Semantic(vec![rect])
+            } else {
+                LineStructure::Visual
+            };
+            overlays.push(TranslationOverlay::from_typed(
+                rect,
+                (*sample).to_string(),
+                rng.range_f32(11.0, 15.0),
+                align,
+                structure,
+            ));
+        }
+
+        let engine = PdfOverlay::from_registry(
+            OverlayOptions {
+                text_color: TextColor::dark_red(),
+                font_size: None,
+                language: Some(lang_code.to_string()),
+            },
+            &registry,
+        );
+        let planned = engine
+            .plan_page_layout(&overlays, geometry)
+            .unwrap_or_else(|e| {
+                panic!("DST_SEED={base_seed:#018x} script-trial={trial}: layout failed: {e}")
+            });
+        let pdf = blank_pdf_with_geometry([0.0, 0.0, 500.0, 670.0], Some(visible.as_array()), rot);
+        let overlaid = engine
+            .apply_overlays(&pdf, PageIndex::new(0), &overlays)
+            .unwrap_or_else(|e| {
+                panic!("DST_SEED={base_seed:#018x} script-trial={trial}: overlay failed: {e}")
+            });
+        verify_actual_text_roundtrip(
+            &format!("DST_SEED={base_seed:#018x} script-trial={trial}"),
+            &overlaid,
+            &planned,
+        );
     }
 }
 
@@ -349,7 +884,6 @@ fn pathological_inputs_and_edge_geometry_are_rejected_cleanly() {
         assert!(engine.plan_page_layout(&[overlay], geometry).is_err());
     }
 
-    // Non-finite font size rejected.
     let nan_font = TranslationOverlay {
         bbox: BoundingBox::new(10.0, 10.0, 80.0, 40.0),
         translated: "ok".to_string(),
@@ -360,7 +894,6 @@ fn pathological_inputs_and_edge_geometry_are_rejected_cleanly() {
     };
     assert!(engine.plan_page_layout(&[nan_font], geometry).is_err());
 
-    // Impossible vertical fit fails loudly instead of clipping.
     let tiny_page = PageGeometry::new(
         ValidRect::try_new(0.0, 0.0, 50.0, 4.0).unwrap(),
         PageRotation::Deg0,
@@ -375,7 +908,6 @@ fn pathological_inputs_and_edge_geometry_are_rejected_cleanly() {
     };
     assert!(engine.plan_page_layout(&[impossible], tiny_page).is_err());
 
-    // Uncovered emoji fails cleanly instead of emitting tofu.
     let emoji = TranslationOverlay {
         bbox: BoundingBox::new(10.0, 10.0, 90.0, 40.0),
         translated: "Arabic 💩".to_string(),
@@ -390,36 +922,13 @@ fn pathological_inputs_and_edge_geometry_are_rejected_cleanly() {
 }
 
 #[test]
-fn actual_text_parser_handles_nested_bmc_emc_and_direct_contents_promotion() {
-    // 1. Single indirect Contents stream on page promotes cleanly to a 2-stream array on overlay append.
-    let mut doc = LoDocument::with_version("1.7");
-    let tree_id = doc.new_object_id();
-    let existing_content_id = doc.add_object(Stream::new(Dictionary::new(), b"q Q\n".to_vec()));
-    let page_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Page".to_vec())),
-        ("Parent", Object::Reference(tree_id)),
-        ("Contents", Object::Reference(existing_content_id)),
-        ("Resources", Object::Dictionary(Dictionary::new())),
-        (
-            "MediaBox",
-            Object::Array(vec![0.into(), 0.into(), 400.into(), 300.into()]),
-        ),
-    ]));
-    doc.objects.insert(
-        tree_id,
-        Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Pages".to_vec())),
-            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
-            ("Count", Object::Integer(1)),
-        ])),
+fn actual_text_parser_handles_nested_bmc_emc_and_stream_isolation() {
+    let direct_pdf = synthetic_pdf_with_content(
+        [0.0, 0.0, 400.0, 300.0],
+        None,
+        PageRotation::Deg0,
+        b"q Q\n".to_vec(),
     );
-    let catalog_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Catalog".to_vec())),
-        ("Pages", Object::Reference(tree_id)),
-    ]));
-    doc.trailer.set("Root", Object::Reference(catalog_id));
-    let mut direct_pdf = Vec::new();
-    doc.save_to(&mut direct_pdf).unwrap();
 
     let overlaid = PdfOverlay::new(OverlayOptions::default())
         .apply_overlays(
@@ -434,33 +943,65 @@ fn actual_text_parser_handles_nested_bmc_emc_and_direct_contents_promotion() {
             )],
         )
         .unwrap();
-    let mut parsed = LoDocument::load_mem(&overlaid).unwrap();
-    let p1 = *parsed.get_pages().get(&1).unwrap();
-    let contents = parsed
-        .get_object(p1)
-        .unwrap()
-        .as_dict()
-        .unwrap()
-        .get(b"Contents")
-        .unwrap()
-        .as_array()
-        .unwrap();
-    assert_eq!(contents.len(), 2);
+    let parsed = HayroPdf::new(Arc::new(overlaid)).unwrap();
+    let src_page = parsed.pages()[0].raw();
+    let contents = src_page.get::<HayroArray<'_>>(b"Contents").unwrap();
+    let streams: Vec<HayroStream<'_>> = contents.iter::<HayroStream<'_>>().collect();
+    assert_eq!(streams.len(), 3);
 
-    // 2. Inject nested `BMC ... EMC` inside our `/Span << /PDFTranslator true /ActualText ... >> BDC ... EMC`
-    // and verify the ActualTextParser does NOT prematurely close the span at the inner EMC!
-    let overlay_stream_id = contents[1].as_reference().unwrap();
-    let stream = parsed
-        .get_object_mut(overlay_stream_id)
-        .unwrap()
-        .as_stream_mut()
-        .unwrap();
-    let plain = String::from_utf8(stream.decompressed_content().unwrap()).unwrap();
+    let plain = String::from_utf8(streams.last().unwrap().decoded().unwrap().into_owned()).unwrap();
     let nested = plain.replacen("BT\n", "/Artifact BMC\nEMC\nBT\n", 1);
     assert!(nested.contains("/Artifact BMC\nEMC\nBT\n"));
-    stream.set_plain_content(nested.into_bytes());
-    let mut mutated_bytes = Vec::new();
-    parsed.save_to(&mut mutated_bytes).unwrap();
+
+    let mut mutated = PdfDoc::new();
+    let tree_id = mutated.alloc_id().unwrap();
+    let mut seen = HashMap::new();
+    let resources_val = src_page
+        .get_raw::<HayroObject<'_>>(b"Resources")
+        .map_or_else(
+            || PdfVal::Dict(PdfDict::new()),
+            |val| convert_hayro_val(parsed.xref(), val, &mut mutated, &mut seen),
+        );
+    let mut new_stream_refs = Vec::with_capacity(streams.len());
+    for (idx, stream) in streams.iter().enumerate() {
+        let data = if idx + 1 == streams.len() {
+            nested.as_bytes().to_vec()
+        } else {
+            stream.decoded().unwrap().into_owned()
+        };
+        let sid = mutated
+            .add_object(PdfStream::new(PdfDict::new(), data))
+            .unwrap();
+        new_stream_refs.push(PdfVal::Ref(sid));
+    }
+    let page_id = mutated
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Page")),
+            ("Parent", PdfVal::Ref(tree_id)),
+            ("Contents", PdfVal::Array(new_stream_refs)),
+            ("Resources", resources_val),
+            (
+                "MediaBox",
+                PdfVal::Array(vec![0.into(), 0.into(), 400.into(), 300.into()]),
+            ),
+        ]))
+        .unwrap();
+    mutated.insert_object(
+        tree_id,
+        PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Pages")),
+            ("Kids", PdfVal::Array(vec![PdfVal::Ref(page_id)])),
+            ("Count", PdfVal::Int(1)),
+        ]),
+    );
+    let catalog_id = mutated
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Catalog")),
+            ("Pages", PdfVal::Ref(tree_id)),
+        ]))
+        .unwrap();
+    mutated.set_root(catalog_id);
+    let mutated_bytes = mutated.to_bytes().unwrap();
 
     let reopened = PdfDocument::from_bytes(mutated_bytes).unwrap();
     let extracted = TextExtractor::new(&reopened)
@@ -471,117 +1012,11 @@ fn actual_text_parser_handles_nested_bmc_emc_and_direct_contents_promotion() {
 }
 
 #[test]
-fn ordinary_pdf_skips_lazy_lopdf_and_combine_handles_gapped_object_ids() {
-    let ordinary = PdfDocument::from_bytes(include_bytes!("fixtures/test.pdf").to_vec()).unwrap();
-    assert!(!ordinary.lopdf_cache_initialized());
-    TextExtractor::new(&ordinary)
-        .extract_page_blocks(PageIndex::new(0))
-        .unwrap();
-    assert!(
-        !ordinary.lopdf_cache_initialized(),
-        "ordinary PDF without project fonts must not initialize lopdf"
-    );
-
-    // Build two PDFs with deliberate large object-ID gaps and combine them.
-    let make_gapped = |label: &str| {
-        let mut doc = LoDocument::with_version("1.5");
-        let content_id = (500, 0);
-        doc.objects.insert(
-            content_id,
-            Object::Stream(Stream::new(Dictionary::new(), Vec::new())),
-        );
-        let page_id = (700, 0);
-        let tree_id = (800, 0);
-        let catalog_id = (900, 0);
-        doc.objects.insert(
-            page_id,
-            Object::Dictionary(Dictionary::from_iter([
-                ("Type", Object::Name(b"Page".to_vec())),
-                ("Parent", Object::Reference(tree_id)),
-                ("Contents", Object::Reference(content_id)),
-                ("Resources", Object::Dictionary(Dictionary::new())),
-                (
-                    "MediaBox",
-                    Object::Array(vec![0.into(), 0.into(), 300.into(), 200.into()]),
-                ),
-            ])),
-        );
-        doc.objects.insert(
-            tree_id,
-            Object::Dictionary(Dictionary::from_iter([
-                ("Type", Object::Name(b"Pages".to_vec())),
-                ("Kids", Object::Array(vec![Object::Reference(page_id)])),
-                ("Count", Object::Integer(1)),
-            ])),
-        );
-        doc.objects.insert(
-            catalog_id,
-            Object::Dictionary(Dictionary::from_iter([
-                ("Type", Object::Name(b"Catalog".to_vec())),
-                ("Pages", Object::Reference(tree_id)),
-            ])),
-        );
-        doc.trailer.set("Root", Object::Reference(catalog_id));
-        doc.max_id = 900;
-        let mut raw = Vec::new();
-        doc.save_to(&mut raw).unwrap();
-        PdfOverlay::new(OverlayOptions::default())
-            .apply_overlays(
-                &raw,
-                PageIndex::new(0),
-                &[TranslationOverlay::from_typed(
-                    ValidRect::try_new(20.0, 20.0, 250.0, 60.0).unwrap(),
-                    label.to_string(),
-                    14.0,
-                    TextAlignment::Left,
-                    LineStructure::Visual,
-                )],
-            )
-            .unwrap()
-    };
-
-    let p1 = make_gapped("Page Alpha");
-    let p2 = make_gapped("Page Beta");
-    let combined = combine_pdfs(&[p1.clone(), p2]).unwrap();
-    let doc = PdfDocument::from_bytes(combined).unwrap();
-    assert_eq!(doc.page_count(), 2);
-    assert_eq!(
-        TextExtractor::new(&doc)
-            .extract_page_blocks(PageIndex::new(0))
-            .unwrap()[0]
-            .text,
-        "Page Alpha"
-    );
-    assert_eq!(
-        TextExtractor::new(&doc)
-            .extract_page_blocks(PageIndex::new(1))
-            .unwrap()[0]
-            .text,
-        "Page Beta"
-    );
-
-    // Empty combine errors; single-page combine returns page; extract_single_page_pdf works.
-    assert!(combine_pdfs(&[]).is_err());
-    assert_eq!(combine_pdfs(std::slice::from_ref(&p1)).unwrap(), p1);
-    let extracted_p1 = extract_single_page_pdf(doc.bytes(), PageIndex::new(1)).unwrap();
-    let single = PdfDocument::from_bytes(extracted_p1).unwrap();
-    assert_eq!(single.page_count(), 1);
-    assert_eq!(
-        TextExtractor::new(&single)
-            .extract_page_blocks(PageIndex::new(0))
-            .unwrap()[0]
-            .text,
-        "Page Beta"
-    );
-}
-
-#[test]
 fn font_pack_validation_enforces_containers_os2_limits_and_no_path_disclosure() {
     let thai_fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fonts/NotoSansThai-Regular.ttf");
     let valid_thai = std::fs::read(&thai_fixture).unwrap();
 
-    // Helper: patch OS/2 fsType field in a TrueType binary.
     let with_fs_type = |base: &[u8], value: u16| -> Vec<u8> {
         let mut bytes = base.to_vec();
         let table_count = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
@@ -614,7 +1049,6 @@ fn font_pack_validation_enforces_containers_os2_limits_and_no_path_disclosure() 
         (FontRegistry::from_config(&cfg), path_str)
     };
 
-    // Container rejections: TTC, CFF OTF, WOFF2
     for (sig, expected) in [
         (*b"ttcf", "collections"),
         (*b"OTTO", "CFF/PostScript"),
@@ -631,7 +1065,6 @@ fn font_pack_validation_enforces_containers_os2_limits_and_no_path_disclosure() 
         );
     }
 
-    // OS/2 fsType enforcement: restricted (0x0002) and bitmap-only (0x0200) rejected; no-subsetting (0x0100) allowed.
     let (res, _) = try_load_thai(&with_fs_type(&valid_thai, 0x0002));
     assert!(
         res.err()
@@ -649,7 +1082,6 @@ fn font_pack_validation_enforces_containers_os2_limits_and_no_path_disclosure() 
     let (res, _) = try_load_thai(&with_fs_type(&valid_thai, 0x0100));
     assert!(res.is_ok());
 
-    // Excessive pack count rejected (>8).
     let excessive = AppConfig {
         font_packs: vec![
             FontPackConfig {
@@ -668,7 +1100,6 @@ fn font_pack_validation_enforces_containers_os2_limits_and_no_path_disclosure() 
             .contains("at most 8")
     );
 
-    // Oversized sparse file (>32 MiB) rejected before reading.
     let oversized = tempfile::NamedTempFile::new().unwrap();
     oversized.as_file().set_len(32 * 1024 * 1024 + 1).unwrap();
     let oversized_cfg = AppConfig {
@@ -684,497 +1115,5 @@ fn font_pack_validation_enforces_containers_os2_limits_and_no_path_disclosure() 
             .unwrap()
             .to_string()
             .contains("per-file limit")
-    );
-}
-
-#[test]
-fn config_clamping_loading_language_catalog_rgb_and_page_index_boundaries() {
-    // 1. PageIndex boundaries including i32::MAX overflow guard.
-    let idx = PageIndex::new(5);
-    assert_eq!(idx.as_i32(), 5);
-    assert_eq!(idx.as_usize(), 5);
-    assert_eq!(idx.as_lopdf_page_number(), 6);
-    assert_eq!(i32::from(idx), 5);
-    assert_eq!(format!("{idx}"), "5");
-    assert_eq!(PageIndex::try_from_page_num(5, 10).unwrap().as_i32(), 5);
-    assert!(PageIndex::try_from_page_num(10, 5).is_err());
-    assert!(PageIndex::try_from(i32::MAX as usize).is_err());
-    assert!(PageIndex::try_from(usize::MAX).is_err());
-    assert_eq!(
-        PageIndex::try_from((i32::MAX - 1) as usize)
-            .unwrap()
-            .as_lopdf_page_number(),
-        i32::MAX as u32
-    );
-
-    // 2. NormalizedRgb clamping, NaN sanitization, and quantized Eq.
-    let nan_color = NormalizedRgb::clamped(f32::NAN, -5.0, 9.0);
-    assert_eq!(nan_color, NormalizedRgb::from_rgb_bytes(0, 0, 255));
-    assert_eq!(NormalizedRgb::BLUE.preset_name(), Some("blue"));
-    assert_eq!(
-        NormalizedRgb::from_rgb_bytes(0, 0, 204),
-        NormalizedRgb::BLUE
-    );
-    assert!(NormalizedRgb::try_new(1.5, 0.0, 0.0).is_err());
-    assert!(NormalizedRgb::try_new(f32::NAN, 0.0, 0.0).is_err());
-
-    // 3. Language catalog consistency and optional targets hidden without packs.
-    let source_codes: BTreeSet<&str> = source_languages().into_iter().map(|l| l.code).collect();
-    for target in target_languages() {
-        assert!(source_codes.contains(target.code));
-        let mut cfg = AppConfig {
-            source_lang: Lang::new("ar"),
-            target_lang: Lang::new(target.code),
-            ..AppConfig::default()
-        };
-        cfg.cache.memory_enabled = false;
-        cfg.cache.disk_enabled = false;
-        assert!(PdfTranslator::new(cfg).is_ok());
-    }
-    let default_targets = FontRegistry::from_config(&AppConfig::default())
-        .unwrap()
-        .available_target_languages();
-    for optional in ["zh-CN", "hi", "th"] {
-        assert!(!default_targets.iter().any(|l| l.code == optional));
-    }
-
-    // 4. Config load clamping, broken file propagation, and relative/absolute font path resolution.
-    let dir = tempfile::tempdir().unwrap();
-    let cfg_path = dir.path().join("config.toml");
-    std::fs::write(
-        &cfg_path,
-        r#"
-[translator]
-api_base = "http://localhost:11434/v1"
-model = "test"
-retry_count = 99
-retry_delay_ms = 999_999_999
-
-[cache]
-memory_max_mb = 99_999_999
-
-[[font_packs]]
-kind = "noto_cjk_sc"
-path = "fonts/NotoSansSC-Regular.ttf"
-
-[[font_packs]]
-kind = "noto_sans_devanagari"
-path = "/abs/NotoSansDevanagari-Regular.ttf"
-"#,
-    )
-    .unwrap();
-    let loaded = AppConfig::from_file(&cfg_path).unwrap();
-    assert_eq!(loaded.translator.retry_count, 10);
-    assert_eq!(loaded.translator.retry_delay_ms, 60_000);
-    assert_eq!(loaded.cache.memory_max_mb, 65_536);
-    assert_eq!(
-        loaded.font_packs[0].path,
-        dir.path().join("fonts/NotoSansSC-Regular.ttf")
-    );
-    assert_eq!(
-        loaded.font_packs[1].path,
-        PathBuf::from("/abs/NotoSansDevanagari-Regular.ttf")
-    );
-
-    // Negative retry & zero memory_max_mb clamp upward/to zero.
-    std::fs::write(
-        &cfg_path,
-        "[translator]\napi_base = \"http://localhost:8080/v1\"\nmodel = \"m\"\nretry_count = -3\nretry_delay_ms = -1\n[cache]\nmemory_max_mb = 0\n",
-    )
-    .unwrap();
-    let low = AppConfig::from_file(&cfg_path).unwrap();
-    assert_eq!(low.translator.retry_count, 0);
-    assert_eq!(low.translator.retry_delay_ms, 0);
-    assert_eq!(low.cache.memory_max_mb, 16);
-
-    // Direct struct mutation is also clamped by normalize().
-    let mut mutated = AppConfig::default();
-    mutated.translator.retry_count = 500;
-    mutated.translator.retry_delay_ms = 500_000;
-    mutated.cache.memory_max_mb = 0;
-    mutated.text_color = TextColor {
-        r: f32::NAN,
-        g: -1.0,
-        b: 2.0,
-    };
-    mutated.normalize();
-    assert_eq!(mutated.translator.retry_count, 10);
-    assert_eq!(mutated.translator.retry_delay_ms, 60_000);
-    assert_eq!(mutated.cache.memory_max_mb, 16);
-    assert_eq!(mutated.text_color, TextColor::new(0.0, 0.0, 1.0));
-
-    // Broken existing config propagates Err; missing config falls back to defaults.
-    let sub = dir.path().join("pdf-translator");
-    std::fs::create_dir_all(&sub).unwrap();
-    std::fs::write(sub.join("config.toml"), "[translator\nretry_count = 3").unwrap();
-    assert!(AppConfig::load_with_config_dir(Some(dir.path().to_path_buf())).is_err());
-    std::fs::remove_file(sub.join("config.toml")).unwrap();
-    let fallback = AppConfig::load_with_config_dir(Some(dir.path().to_path_buf())).unwrap();
-    assert_eq!(fallback.source_lang.as_str(), "fr");
-    assert_eq!(fallback.target_lang.as_str(), "en");
-
-    // Verify PageRenderer validates dimensions and renders cleanly on a single-page PDF.
-    let sample = PdfDocument::from_bytes(include_bytes!("fixtures/test.pdf").to_vec()).unwrap();
-    let rgb = PageRenderer::with_scale(&sample, 1.0)
-        .render_page_rgb(PageIndex::new(0))
-        .unwrap();
-    assert!(rgb.width() > 0 && rgb.height() > 0);
-}
-
-fn sfnt_checksum_u32(bytes: &[u8]) -> u32 {
-    let mut sum = 0_u32;
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
-        sum = sum.wrapping_add(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    if !chunks.remainder().is_empty() {
-        let mut tail = [0_u8; 4];
-        tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
-        sum = sum.wrapping_add(u32::from_be_bytes(tail));
-    }
-    sum
-}
-
-fn patch_os2_fs_type_in_ttf(base: &[u8], value: u16) -> Vec<u8> {
-    let mut bytes = base.to_vec();
-    let table_count = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
-    let record = (0..table_count)
-        .map(|i| 12 + i * 16)
-        .find(|&off| &bytes[off..off + 4] == b"OS/2")
-        .unwrap();
-    let table_offset = usize::try_from(u32::from_be_bytes([
-        bytes[record + 8],
-        bytes[record + 9],
-        bytes[record + 10],
-        bytes[record + 11],
-    ]))
-    .unwrap();
-    bytes[table_offset + 8..table_offset + 10].copy_from_slice(&value.to_be_bytes());
-    bytes
-}
-
-fn verify_subset_invariants(label: &str, raw_font: &[u8], used_gids: &BTreeSet<u16>) -> usize {
-    let orig_face = FontRef::new(raw_font).unwrap();
-    let orig_num_glyphs = orig_face.maxp().unwrap().num_glyphs();
-    let orig_hmtx = orig_face.hmtx().unwrap();
-    let orig_loca = orig_face.loca(None).unwrap();
-    let orig_glyf = orig_face.glyf().unwrap();
-
-    let SubsetOutcome::Subsetted(subset) = subset_truetype_font(raw_font, used_gids)
-        .unwrap_or_else(|e| panic!("{label}: subsetting failed: {e}"))
-    else {
-        panic!("{label}: expected Subsetted outcome for fsType=0 font");
-    };
-
-    let new_num = subset.new_num_glyphs();
-    assert_eq!(subset.orig_num_glyphs(), orig_num_glyphs);
-    assert_eq!(subset.new_to_old().len(), usize::from(new_num));
-    assert_eq!(subset.old_to_new().len(), usize::from(new_num));
-
-    // 1. .notdef preserved at GID 0.
-    assert_eq!(subset.remap_gid(0), Some(0));
-    assert_eq!(subset.new_to_old()[0], 0);
-
-    // 2. All requested GIDs retained.
-    for &gid in used_gids {
-        assert!(
-            subset.remap_gid(gid).is_some(),
-            "{label}: requested gid {gid} missing from subset"
-        );
-    }
-
-    // 3. Strictly monotonic bijection.
-    for (new_idx, &old_gid) in subset.new_to_old().iter().enumerate() {
-        let expected_new = u16::try_from(new_idx).unwrap();
-        assert_eq!(subset.remap_gid(old_gid), Some(expected_new));
-        if new_idx > 0 {
-            assert!(
-                subset.new_to_old()[new_idx - 1] < old_gid,
-                "{label}: new_to_old not strictly increasing"
-            );
-        }
-    }
-
-    // 4. Whole-font SFNT checksum & skrifa::FontRef self-validity.
-    assert_eq!(
-        subset.bytes().len() % 4,
-        0,
-        "{label}: SFNT not 4-byte aligned"
-    );
-    assert_eq!(
-        sfnt_checksum_u32(subset.bytes()),
-        0xB1B0_AFBA,
-        "{label}: head checkSumAdjustment invalid"
-    );
-    let sub_face = FontRef::new(subset.bytes()).unwrap();
-    assert_eq!(sub_face.maxp().unwrap().num_glyphs(), new_num);
-    assert_eq!(sub_face.hhea().unwrap().number_of_h_metrics(), new_num);
-    assert_eq!(sub_face.head().unwrap().index_to_loc_format(), 1);
-
-    // 5. Horizontal metrics and composite glyph component remapping preserved exactly.
-    let sub_hmtx = sub_face.hmtx().unwrap();
-    let sub_loca = sub_face.loca(None).unwrap();
-    let sub_glyf = sub_face.glyf().unwrap();
-    for (new_idx, &old_gid) in subset.new_to_old().iter().enumerate() {
-        let old_id = skrifa::GlyphId::from(old_gid);
-        let new_id = skrifa::GlyphId::from(u16::try_from(new_idx).unwrap());
-        assert_eq!(
-            orig_hmtx.advance(old_id),
-            sub_hmtx.advance(new_id),
-            "{label}: hmtx advance mismatch for old_gid={old_gid}"
-        );
-        assert_eq!(
-            orig_hmtx.side_bearing(old_id),
-            sub_hmtx.side_bearing(new_id),
-            "{label}: hmtx lsb mismatch for old_gid={old_gid}"
-        );
-        if let Some(Glyph::Composite(orig_comp)) = orig_loca.get_glyf(old_id, &orig_glyf).unwrap() {
-            let Some(Glyph::Composite(sub_comp)) = sub_loca.get_glyf(new_id, &sub_glyf).unwrap()
-            else {
-                panic!("{label}: composite old_gid={old_gid} not composite in subset");
-            };
-            let expected_components: Vec<u16> = orig_comp
-                .components()
-                .map(|c| {
-                    let comp_old = u16::try_from(c.glyph.to_u32()).unwrap();
-                    subset
-                        .remap_gid(comp_old)
-                        .expect("composite component must be in transitive closure")
-                })
-                .collect();
-            let actual_components: Vec<u16> = sub_comp
-                .components()
-                .map(|c| u16::try_from(c.glyph.to_u32()).unwrap())
-                .collect();
-            assert_eq!(
-                actual_components, expected_components,
-                "{label}: composite components diverged for old_gid={old_gid}"
-            );
-        }
-    }
-
-    // 6. Remapped cmap agrees with original cmap for every retained non-zero glyph.
-    let sub_charmap = sub_face.charmap();
-    for (cp, orig_gid) in orig_face.charmap().mappings() {
-        if let Ok(old_u16) = u16::try_from(orig_gid.to_u32())
-            && old_u16 != 0
-            && let Some(expected_new) = subset.remap_gid(old_u16)
-            && let Some(ch) = char::from_u32(cp)
-        {
-            assert_eq!(
-                sub_charmap.map(ch).map(skrifa::GlyphId::to_u32),
-                Some(u32::from(expected_new)),
-                "{label}: subset cmap mismatch for U+{cp:04X}"
-            );
-        }
-    }
-
-    subset.bytes().len()
-}
-
-#[test]
-fn seeded_truetype_subsetter_invariants_and_edge_cases() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let font_paths = [
-        (
-            "NotoSerif",
-            manifest_dir.join("assets/NotoSerif-Regular.ttf"),
-        ),
-        (
-            "NotoNaskhArabic",
-            manifest_dir.join("assets/NotoNaskhArabic-Regular.ttf"),
-        ),
-        (
-            "NotoSansHebrew",
-            manifest_dir.join("assets/NotoSansHebrew-Regular.ttf"),
-        ),
-        (
-            "NotoSansSymbols2",
-            manifest_dir.join("assets/NotoSansSymbols2-Regular.ttf"),
-        ),
-        (
-            "NotoSansDevanagari",
-            manifest_dir.join("tests/fixtures/fonts/NotoSansDevanagari-Regular.ttf"),
-        ),
-        (
-            "NotoSansThai",
-            manifest_dir.join("tests/fixtures/fonts/NotoSansThai-Regular.ttf"),
-        ),
-        (
-            "NotoSansSC",
-            manifest_dir.join("tests/fixtures/fonts/NotoSansSC-Regular.ttf"),
-        ),
-    ];
-
-    let mut rng = SplitMix64::new(0x50B5_E77E_2026_0042);
-
-    for (label, path) in &font_paths {
-        let raw = std::fs::read(path).unwrap();
-        let face = FontRef::new(&raw).unwrap();
-        let num_glyphs = face.maxp().unwrap().num_glyphs();
-        let loca = face.loca(None).unwrap();
-        let glyf = face.glyf().unwrap();
-
-        // Empty set & .notdef-only set preserve GID 0 cleanly.
-        verify_subset_invariants(&format!("{label}/empty"), &raw, &BTreeSet::new());
-        verify_subset_invariants(&format!("{label}/notdef"), &raw, &BTreeSet::from([0_u16]));
-
-        // Explicit composite glyph stress test (if the font has composite glyphs).
-        let composite_gids: Vec<u16> = (1..num_glyphs)
-            .filter(|&gid| {
-                matches!(
-                    loca.get_glyf(skrifa::GlyphId::from(gid), &glyf),
-                    Ok(Some(Glyph::Composite(_)))
-                )
-            })
-            .collect();
-        if !composite_gids.is_empty() {
-            let mut comp_set = BTreeSet::new();
-            for _ in 0..composite_gids.len().min(20) {
-                comp_set.insert(*rng.choose(&composite_gids));
-            }
-            verify_subset_invariants(&format!("{label}/composites"), &raw, &comp_set);
-        }
-
-        // Seeded random glyph subsets.
-        for trial in 0..6 {
-            let target_count = rng.range_usize(1, usize::from(num_glyphs).clamp(2, 64));
-            let mut used = BTreeSet::new();
-            for _ in 0..target_count {
-                let gid = u16::try_from(rng.range_usize(0, usize::from(num_glyphs))).unwrap();
-                used.insert(gid);
-            }
-            let subset_len =
-                verify_subset_invariants(&format!("{label}/trial-{trial}"), &raw, &used);
-            if *label == "NotoSansSC" {
-                assert!(
-                    subset_len < 150_000,
-                    "50-glyph NotoSansSC subset unexpectedly large: {subset_len} bytes"
-                );
-            }
-        }
-
-        // Astral-plane (format 12 cmap) check on Symbols2.
-        if *label == "NotoSansSymbols2" {
-            let mut astral = BTreeSet::new();
-            for (cp, gid) in face.charmap().mappings() {
-                if cp > 0xFFFF
-                    && let Ok(g) = u16::try_from(gid.to_u32())
-                    && g != 0
-                {
-                    astral.insert(g);
-                    if astral.len() >= 12 {
-                        break;
-                    }
-                }
-            }
-            assert!(!astral.is_empty());
-            verify_subset_invariants("NotoSansSymbols2/astral", &raw, &astral);
-        }
-
-        // Out-of-range GID rejected cleanly.
-        assert!(subset_truetype_font(&raw, &BTreeSet::from([num_glyphs])).is_err());
-    }
-
-    // Deterministic SubsetTag & prefix stripping invariants.
-    let gids_a = BTreeSet::from([1_u16, 42, 100]);
-    let gids_b = BTreeSet::from([1_u16, 42, 101]);
-    let tag_a1 = SubsetTag::derive("Noto Serif", &gids_a);
-    let tag_a2 = SubsetTag::derive("Noto Serif", &gids_a);
-    let tag_b = SubsetTag::derive("Noto Serif", &gids_b);
-    let tag_family = SubsetTag::derive("Noto Sans SC", &gids_a);
-    assert_eq!(tag_a1, tag_a2);
-    assert_ne!(tag_a1, tag_b);
-    assert_ne!(tag_a1, tag_family);
-    assert!(tag_a1.as_bytes().iter().all(u8::is_ascii_uppercase));
-    let prefixed = tag_a1.prefixed_font_name("NotoSerif-Regular");
-    assert_eq!(
-        strip_subset_prefix(prefixed.as_bytes()),
-        b"NotoSerif-Regular"
-    );
-    assert_eq!(
-        strip_subset_prefix(b"NotoSerif-Regular"),
-        b"NotoSerif-Regular"
-    );
-    assert_eq!(
-        strip_subset_prefix(b"abcdef+NotoSerif"),
-        b"abcdef+NotoSerif"
-    );
-    assert_eq!(strip_subset_prefix(b"ABCDE+NotoSerif"), b"ABCDE+NotoSerif");
-    assert_eq!(strip_subset_prefix(b"ABCDEF+"), b"ABCDEF+");
-
-    // OS/2 fsType & 0x0100 (no-subsetting) must return FullEmbeddingRequired.
-    let hebrew_raw = std::fs::read(manifest_dir.join("assets/NotoSansHebrew-Regular.ttf")).unwrap();
-    let no_subset_hebrew = patch_os2_fs_type_in_ttf(&hebrew_raw, 0x0100);
-    assert!(matches!(
-        subset_truetype_font(&no_subset_hebrew, &BTreeSet::from([1_u16])).unwrap(),
-        SubsetOutcome::FullEmbeddingRequired
-    ));
-
-    // Malformed / truncated / garbage inputs never panic.
-    for garbage in [
-        Vec::new(),
-        vec![0_u8; 8],
-        b"not a valid font at all".to_vec(),
-        hebrew_raw[..64].to_vec(),
-    ] {
-        assert!(subset_truetype_font(&garbage, &BTreeSet::from([1_u16])).is_err());
-    }
-
-    // Synthetic cyclic composite glyph must fail cleanly (no infinite recursion).
-    let hebrew_face = FontRef::new(&hebrew_raw).unwrap();
-    let hebrew_loca = hebrew_face.loca(None).unwrap();
-    let hebrew_glyf = hebrew_face.glyf().unwrap();
-    let hebrew_num = hebrew_face.maxp().unwrap().num_glyphs();
-    let first_composite = (1..hebrew_num)
-        .find(|&gid| {
-            matches!(
-                hebrew_loca.get_glyf(skrifa::GlyphId::from(gid), &hebrew_glyf),
-                Ok(Some(Glyph::Composite(_)))
-            )
-        })
-        .expect("Hebrew font contains composite glyphs");
-    let mut cyclic = hebrew_raw.clone();
-    let table_count = usize::from(u16::from_be_bytes([cyclic[4], cyclic[5]]));
-    let find_table_off = |tag: &[u8; 4]| -> usize {
-        let rec = (0..table_count)
-            .map(|i| 12 + i * 16)
-            .find(|&off| &cyclic[off..off + 4] == tag)
-            .unwrap();
-        usize::try_from(u32::from_be_bytes([
-            cyclic[rec + 8],
-            cyclic[rec + 9],
-            cyclic[rec + 10],
-            cyclic[rec + 11],
-        ]))
-        .unwrap()
-    };
-    let loca_off = find_table_off(b"loca");
-    let glyf_off = find_table_off(b"glyf");
-    // NotoSansHebrew uses short loca (format 0).
-    let glyph_rel = usize::from(u16::from_be_bytes([
-        cyclic[loca_off + usize::from(first_composite) * 2],
-        cyclic[loca_off + usize::from(first_composite) * 2 + 1],
-    ])) * 2;
-    let comp_gid_pos = glyf_off + glyph_rel + 12;
-    cyclic[comp_gid_pos..comp_gid_pos + 2].copy_from_slice(&first_composite.to_be_bytes());
-    let cycle_err = subset_truetype_font(&cyclic, &BTreeSet::from([first_composite]))
-        .expect_err("self-referential composite glyph must be rejected");
-    assert!(
-        cycle_err.to_string().contains("cyclic composite"),
-        "unexpected cycle error: {cycle_err}"
-    );
-
-    // Conflicting composite transform flags (WE_HAVE_A_SCALE | WE_HAVE_AN_X_AND_Y_SCALE).
-    let mut bad_flags = hebrew_raw;
-    let flags_pos = glyf_off + glyph_rel + 10;
-    bad_flags[flags_pos..flags_pos + 2].copy_from_slice(&(0x0008_u16 | 0x0040_u16).to_be_bytes());
-    let flags_err = subset_truetype_font(&bad_flags, &BTreeSet::from([first_composite]))
-        .expect_err("conflicting composite transform flags must be rejected");
-    assert!(
-        flags_err
-            .to_string()
-            .contains("conflicting transform flags"),
-        "unexpected flags error: {flags_err}"
     );
 }

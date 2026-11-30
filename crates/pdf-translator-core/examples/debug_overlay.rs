@@ -1,19 +1,27 @@
-#![allow(
-    clippy::collapsible_if,
-    clippy::collapsible_match,
-    clippy::explicit_iter_loop,
-    clippy::expect_used,
-    clippy::print_stdout,
-    clippy::print_stderr,
-    clippy::uninlined_format_args,
-    clippy::unwrap_used
-)]
-
-use pdf_translator_core::pdf::{
-    OverlayOptions, PdfDocument, PdfOverlay, TextExtractor, TranslationOverlay,
+use hayro_syntax::{
+    Pdf as HayroPdf,
+    object::{Array as HayroArray, Dict as HayroDict, Stream as HayroStream},
 };
+use pdf_translator_core::pdf::{
+    OverlayOptions, PdfDocument, PdfOverlay, SourceLineStructure, TextExtractor, TranslationOverlay,
+};
+use std::collections::HashSet;
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+struct CliArgs {
+    input_path: PathBuf,
+    output_path: PathBuf,
+    page: usize,
+}
+
+enum RunError {
+    Usage(String),
+    Runtime(String),
+}
 
 fn normalized(text: &str) -> String {
     text.chars()
@@ -35,56 +43,72 @@ fn normalized(text: &str) -> String {
         .collect()
 }
 
-fn main() {
+fn parse_args() -> Result<CliArgs, RunError> {
+    const USAGE: &str = "usage: debug_overlay <input.pdf> <output.pdf> <page-index>";
     let mut args = std::env::args_os().skip(1);
-    let input = args.next().unwrap_or_else(|| {
-        eprintln!("usage: debug_overlay <input.pdf> <output.pdf> <page-index>");
-        std::process::exit(2);
-    });
-    let output = args.next().unwrap_or_else(|| {
-        eprintln!("usage: debug_overlay <input.pdf> <output.pdf> <page-index>");
-        std::process::exit(2);
-    });
-    let page: usize = args
+    let input = args
         .next()
-        .unwrap_or_else(|| {
-            eprintln!("usage: debug_overlay <input.pdf> <output.pdf> <page-index>");
-            std::process::exit(2);
-        })
-        .to_string_lossy()
-        .parse()
-        .unwrap_or_else(|_| {
-            eprintln!("page-index must be a non-negative integer");
-            std::process::exit(2);
-        });
+        .ok_or_else(|| RunError::Usage(USAGE.to_string()))?;
+    let output = args
+        .next()
+        .ok_or_else(|| RunError::Usage(USAGE.to_string()))?;
+    let raw_page = args
+        .next()
+        .ok_or_else(|| RunError::Usage(USAGE.to_string()))?;
     if args.next().is_some() {
-        eprintln!("usage: debug_overlay <input.pdf> <output.pdf> <page-index>");
-        std::process::exit(2);
+        return Err(RunError::Usage(USAGE.to_string()));
     }
+    let page = raw_page
+        .to_string_lossy()
+        .parse::<usize>()
+        .map_err(|_| RunError::Usage("page-index must be a non-negative integer".to_string()))?;
+    Ok(CliArgs {
+        input_path: PathBuf::from(input),
+        output_path: PathBuf::from(output),
+        page,
+    })
+}
 
-    let pdf_path = PathBuf::from(input);
-    let output_path = PathBuf::from(output);
-    let pdf_bytes = fs::read(&pdf_path).expect("Failed to read PDF");
+fn ensure(condition: bool, message: impl FnOnce() -> String) -> Result<(), RunError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(RunError::Runtime(message()))
+    }
+}
 
-    println!("Input PDF size: {} bytes", pdf_bytes.len());
+fn run(out: &mut impl io::Write) -> Result<(), RunError> {
+    let cli = parse_args()?;
+    let pdf_bytes = fs::read(&cli.input_path)
+        .map_err(|err| RunError::Runtime(format!("Failed to read PDF: {err}")))?;
 
-    let source_doc = PdfDocument::from_bytes(pdf_bytes.clone()).expect("Failed to load PDF");
+    let _ = writeln!(out, "Input PDF size: {} bytes", pdf_bytes.len());
+
+    let source_doc = PdfDocument::from_bytes(pdf_bytes.clone())
+        .map_err(|err| RunError::Runtime(format!("Failed to load PDF: {err}")))?;
     let page_index = source_doc
-        .page_index(page)
-        .expect("Page index out of bounds");
+        .page_index(cli.page)
+        .map_err(|err| RunError::Runtime(format!("Page index out of bounds: {err}")))?;
     let blocks = TextExtractor::new(&source_doc)
         .extract_page_blocks(page_index)
-        .expect("Failed to extract page text");
+        .map_err(|err| RunError::Runtime(format!("Failed to extract page text: {err}")))?;
     let title = blocks
         .iter()
         .filter(|block| normalized(&block.text) == normalized("La Cigale et la Fourmi"))
         .collect::<Vec<_>>();
-    assert_eq!(title.len(), 1, "expected one separated fable title");
-    assert_eq!(
-        title[0].line_structure,
-        pdf_translator_core::pdf::SourceLineStructure::Visual,
-        "the separated title must not be promoted with the stanza"
-    );
+    ensure(title.len() == 1, || {
+        format!("expected one separated fable title, found {}", title.len())
+    })?;
+    ensure(
+        title[0].line_structure == SourceLineStructure::Visual,
+        || {
+            format!(
+                "the separated title must not be promoted with the stanza: {:?}",
+                title[0].line_structure
+            )
+        },
+    )?;
+
     let source_lines = [
         "La cigale ayant chanté",
         "Tout l'été,",
@@ -109,7 +133,9 @@ fn main() {
         "Praying her to lend him",
         "Some grain to subsist",
     ];
-    assert_eq!(source_lines.len(), translated_lines.len());
+    ensure(source_lines.len() == translated_lines.len(), || {
+        "source_lines and translated_lines length mismatch".to_string()
+    })?;
 
     let mut matched_blocks = Vec::with_capacity(source_lines.len());
     for source in source_lines {
@@ -119,15 +145,18 @@ fn main() {
             .filter(|(_, candidate)| normalized(&candidate.text).contains(&normalized(source)))
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        assert_eq!(
-            matches.len(),
-            1,
-            "expected exactly one extracted block for {source:?}, found {}",
-            matches.len()
-        );
+        ensure(matches.len() == 1, || {
+            format!(
+                "expected exactly one extracted block for {source:?}, found {}",
+                matches.len()
+            )
+        })?;
         matched_blocks.push(matches[0]);
     }
-    assert_eq!(matched_blocks.len(), source_lines.len());
+    ensure(matched_blocks.len() == source_lines.len(), || {
+        "matched block count mismatch".to_string()
+    })?;
+
     let mut test_overlays = Vec::new();
     for (block_index, block) in blocks.iter().enumerate() {
         let line_indexes = matched_blocks
@@ -138,36 +167,44 @@ fn main() {
         if line_indexes.is_empty() {
             continue;
         }
-        assert!(
+        ensure(
             block.bbox.x0 < block.bbox.x1
                 && block.bbox.y0 < block.bbox.y1
                 && [block.bbox.x0, block.bbox.y0, block.bbox.x1, block.bbox.y1]
                     .iter()
                     .all(|value| value.is_finite()),
-            "invalid geometry for block {:?}: {:?}",
-            block.text,
-            block.bbox
-        );
-        assert_eq!(
-            block.line_bboxes.len(),
-            line_indexes.len(),
-            "source line geometry count mismatch for block {:?}",
-            block.text
-        );
-        if line_indexes.len() > 1 {
-            assert_eq!(
-                block.text.lines().count(),
+            || {
+                format!(
+                    "invalid geometry for block {:?}: {:?}",
+                    block.text, block.bbox
+                )
+            },
+        )?;
+        ensure(block.line_bboxes.len() == line_indexes.len(), || {
+            format!(
+                "source line geometry count mismatch for block {:?}: expected {}, got {}",
+                block.text,
                 line_indexes.len(),
-                "multi-line extracted block lost semantic newlines: {:?}",
-                block.text
-            );
+                block.line_bboxes.len()
+            )
+        })?;
+        if line_indexes.len() > 1 {
+            ensure(block.text.lines().count() == line_indexes.len(), || {
+                format!(
+                    "multi-line extracted block lost semantic newlines: {:?}",
+                    block.text
+                )
+            })?;
         }
-        assert_eq!(
-            block.line_structure,
-            pdf_translator_core::pdf::SourceLineStructure::Semantic,
-            "recovered fable stanza block was not semantically promoted: {:?}",
-            block.text
-        );
+        ensure(
+            block.line_structure == SourceLineStructure::Semantic,
+            || {
+                format!(
+                    "recovered fable stanza block was not semantically promoted: {:?}",
+                    block.text
+                )
+            },
+        )?;
         let source_line_bboxes = block.line_bboxes.clone();
         let translated = line_indexes
             .iter()
@@ -182,65 +219,80 @@ fn main() {
             source_line_bboxes,
             source_line_structure: block.line_structure,
         });
-        println!("Matched source block: {:?}", block.text);
+        let _ = writeln!(out, "Matched source block: {:?}", block.text);
     }
-    assert_eq!(
-        matched_blocks
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len(),
-        test_overlays.len()
-    );
-    let overlay = PdfOverlay::new(OverlayOptions::default());
 
+    let unique_blocks = matched_blocks.iter().collect::<HashSet<_>>().len();
+    ensure(unique_blocks == test_overlays.len(), || {
+        format!(
+            "unique matched block count {unique_blocks} != overlay count {}",
+            test_overlays.len()
+        )
+    })?;
+
+    let overlay = PdfOverlay::new(OverlayOptions::default());
     let result = overlay
         .apply_overlays(&pdf_bytes, page_index, &test_overlays)
-        .expect("Failed to apply overlays");
-    fs::write(&output_path, &result).expect("Failed to write output");
-    println!("Wrote output to: {}", output_path.display());
-    println!("Output PDF size: {} bytes", result.len());
+        .map_err(|err| RunError::Runtime(format!("Failed to apply overlays: {err}")))?;
+    fs::write(&cli.output_path, &result)
+        .map_err(|err| RunError::Runtime(format!("Failed to write output: {err}")))?;
+    let _ = writeln!(out, "Wrote output to: {}", cli.output_path.display());
+    let _ = writeln!(out, "Output PDF size: {} bytes", result.len());
 
-    let doc = lopdf::Document::load_mem(&result).expect("Failed to load output PDF");
-    let pages = doc.get_pages();
-    let first_page_id = pages.get(&1).expect("No first page");
-    let page_obj = doc
-        .get_object(*first_page_id)
-        .expect("Failed to get page object");
+    let doc = HayroPdf::new(Arc::new(result))
+        .map_err(|err| RunError::Runtime(format!("Failed to load output PDF: {err:?}")))?;
+    let page = doc
+        .pages()
+        .first()
+        .ok_or_else(|| RunError::Runtime("No first page".to_string()))?;
+    let page_dict = page.raw();
+    let _ = writeln!(out, "\nOutput PDF page structure:");
 
-    if let lopdf::Object::Dictionary(page_dict) = page_obj {
-        println!("\nOutput PDF page structure:");
-
-        if let Ok(res) = page_dict.get(b"Resources") {
-            if let lopdf::Object::Dictionary(res_dict) = res {
-                println!("Resources entries: {}", res_dict.len());
-                if let Ok(font) = res_dict.get(b"Font") {
-                    if let lopdf::Object::Dictionary(font_dict) = font {
-                        println!("Font entries:");
-                        for (key, val) in font_dict.iter() {
-                            println!("  {} => {:?}", String::from_utf8_lossy(key), val);
-                        }
-                    }
-                }
+    if let Some(res_dict) = page_dict.get::<HayroDict<'_>>(b"Resources") {
+        let _ = writeln!(out, "Resources entries: {}", res_dict.len());
+        if let Some(font_dict) = res_dict.get::<HayroDict<'_>>(b"Font") {
+            let _ = writeln!(out, "Font entries:");
+            for (key, val) in font_dict.entries() {
+                let _ = writeln!(
+                    out,
+                    "  {} => {val:?}",
+                    String::from_utf8_lossy(key.as_ref())
+                );
             }
         }
+    }
 
-        if let Ok(contents) = page_dict.get(b"Contents") {
-            match contents {
-                lopdf::Object::Array(arr) => {
-                    println!("\nContents array has {} entries", arr.len());
-                    if let Some(lopdf::Object::Reference(last_ref)) = arr.last() {
-                        if let Ok(lopdf::Object::Stream(stream)) = doc.get_object(*last_ref) {
-                            let content = stream
-                                .decompressed_content()
-                                .unwrap_or_else(|_| stream.content.clone());
-                            let text = String::from_utf8_lossy(&content);
-                            println!("\nLast content stream (our overlay):");
-                            println!("{}", &text[..text.len().min(1000)]);
-                        }
-                    }
-                }
-                _ => println!("Contents is not an array"),
-            }
+    if let Some(arr) = page_dict.get::<HayroArray<'_>>(b"Contents") {
+        let streams: Vec<HayroStream<'_>> = arr.iter::<HayroStream<'_>>().collect();
+        let _ = writeln!(out, "\nContents array has {} entries", streams.len());
+        if let Some(stream) = streams.last() {
+            let content = stream.decoded().map_or_else(
+                |_| stream.raw_data().into_owned(),
+                std::borrow::Cow::into_owned,
+            );
+            let text = String::from_utf8_lossy(&content);
+            let preview: String = text.chars().take(1000).collect();
+            let _ = writeln!(out, "\nLast content stream (our overlay):");
+            let _ = writeln!(out, "{preview}");
+        }
+    } else {
+        let _ = writeln!(out, "Contents is not an array");
+    }
+
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let mut stdout = io::stdout().lock();
+    match run(&mut stdout) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(RunError::Usage(msg)) => {
+            let _ = writeln!(io::stderr().lock(), "{msg}");
+            ExitCode::from(2)
+        }
+        Err(RunError::Runtime(msg)) => {
+            let _ = writeln!(io::stderr().lock(), "{msg}");
+            ExitCode::FAILURE
         }
     }
 }

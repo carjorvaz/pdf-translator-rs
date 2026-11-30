@@ -61,6 +61,10 @@ impl TestDir {
             .env_remove("OPENAI_API_BASE")
             .env_remove("OPENAI_API_KEY")
             .env_remove("OPENAI_MODEL")
+            .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+            .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+            .env_remove("OTEL_EXPORTER_OTLP_HEADERS")
+            .env_remove("OTEL_SERVICE_NAME")
             .env("XDG_CONFIG_HOME", &self.xdg_config)
             .env("XDG_CACHE_HOME", &self.xdg_cache)
             .env("HOME", &self.path);
@@ -1350,5 +1354,54 @@ async fn concurrent_translation_error_fails_cleanly_without_partial_output() -> 
         "failed translation must not create partial output PDF"
     );
     assert_no_leftover_temp_files(dir.path())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn target_language_validation_rejects_unsupported_before_input_and_allows_arabic()
+-> Result<()> {
+    let dir = TestDir::new("target-validation")?;
+
+    let unsupported = dir
+        .cli_command()
+        .args([
+            "this-input-must-not-exist.pdf",
+            "--target",
+            "zh-CN",
+            "--no-cache",
+        ])
+        .output()
+        .await?;
+    let unsupported_stderr = String::from_utf8_lossy(&unsupported.stderr);
+    assert!(!unsupported.status.success());
+    assert!(
+        unsupported_stderr.contains("unsupported target language for PDF rendering: zh-CN"),
+        "unexpected stderr: {unsupported_stderr}"
+    );
+    assert!(
+        !unsupported_stderr.contains("Failed to resolve input path"),
+        "input PDF was touched before target validation: {unsupported_stderr}"
+    );
+
+    let arabic = dir
+        .cli_command()
+        .args([
+            "this-input-must-not-exist.pdf",
+            "--target",
+            "ar",
+            "--no-cache",
+        ])
+        .output()
+        .await?;
+    let arabic_stderr = String::from_utf8_lossy(&arabic.stderr);
+    assert!(!arabic.status.success());
+    assert!(
+        arabic_stderr.contains("Failed to resolve input path"),
+        "supported Arabic target did not reach input handling: {arabic_stderr}"
+    );
+    assert!(
+        !arabic_stderr.contains("unsupported target language for PDF rendering"),
+        "supported Arabic target was rejected: {arabic_stderr}"
+    );
     Ok(())
 }

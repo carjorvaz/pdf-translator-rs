@@ -1,5 +1,3 @@
-//! HTTP route handlers returning HTML fragments for HTMX or binary media.
-
 pub mod batch;
 pub mod download;
 pub mod pages;
@@ -19,12 +17,37 @@ pub use viewer::{get_page_image, get_page_view, get_page_view_query, set_view_mo
 use pdf_translator_core::PageIndex;
 use serde::Deserialize as SerdeDeserialize;
 
-use crate::helpers::OneBasedPage;
+use crate::helpers::{OneBasedPage, SessionId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageVariant {
+    Original,
+    Translated,
+}
+
+impl PageVariant {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Translated => "translated",
+        }
+    }
+}
 
 #[derive(SerdeDeserialize, Default)]
 pub struct PageImageQuery {
     #[serde(default)]
     pub translated: Option<String>,
+}
+
+impl PageImageQuery {
+    pub const fn variant(&self) -> PageVariant {
+        if self.translated.is_some() {
+            PageVariant::Translated
+        } else {
+            PageVariant::Original
+        }
+    }
 }
 
 #[derive(SerdeDeserialize, Default)]
@@ -47,6 +70,12 @@ pub struct TranslateForm {
     pub force: Option<String>,
 }
 
+impl TranslateForm {
+    pub const fn is_forced(&self) -> bool {
+        self.force.is_some()
+    }
+}
+
 #[derive(SerdeDeserialize)]
 pub struct SettingsForm {
     pub source_lang: Option<String>,
@@ -57,8 +86,7 @@ pub struct SettingsForm {
 const PREFETCH_BACKWARD: usize = 1;
 const PREFETCH_FORWARD: usize = 2;
 
-/// Build RFC 8288 `Link` header values for prefetching adjacent page images.
-pub fn prefetch_links(session_id: &str, page: PageIndex, page_count: usize) -> Option<String> {
+pub fn prefetch_links(session_id: SessionId, page: PageIndex, page_count: usize) -> Option<String> {
     let page = page.as_usize();
     let start = page.saturating_sub(PREFETCH_BACKWARD);
     let end = (page + PREFETCH_FORWARD + 1).min(page_count);

@@ -1,11 +1,16 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
-use lopdf::{Document, Object, ObjectId};
+use hayro_syntax::{
+    object::{Dict, MaybeRef, Number, Object, ObjectIdentifier},
+    page::Page,
+    xref::XRef,
+};
 
 use crate::error::{Error, Result};
 
-/// Raw bounding box `(x0, y0, x1, y1)` in normalized visible-page coordinates
-/// (top-left origin, y-down).
+pub(super) const MAX_INDIRECT_CHAIN_DEPTH: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoundingBox {
     pub x0: f32,
@@ -32,7 +37,6 @@ impl BoundingBox {
     }
 }
 
-/// Non-empty, finite rectangle guaranteeing `x0 < x1` and `y0 < y1`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ValidRect {
     x0: f32,
@@ -48,7 +52,9 @@ impl ValidRect {
             && x1.is_finite()
             && y1.is_finite()
             && x0 < x1
-            && y0 < y1;
+            && y0 < y1
+            && (x1 - x0).is_finite()
+            && (y1 - y0).is_finite();
         valid.then_some(Self { x0, y0, x1, y1 })
     }
 
@@ -127,6 +133,16 @@ impl ValidRect {
         }
     }
 
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        Self::try_new(
+            self.x0.max(other.x0),
+            self.y0.max(other.y0),
+            self.x1.min(other.x1),
+            self.y1.min(other.y1),
+        )
+    }
+
     pub fn overlaps_significantly(self, other: Self, min_ratio: f32) -> bool {
         let width = (self.x1.min(other.x1) - self.x0.max(other.x0)).max(0.0);
         let height = (self.y1.min(other.y1) - self.y0.max(other.y0)).max(0.0);
@@ -152,7 +168,6 @@ impl From<ValidRect> for BoundingBox {
     }
 }
 
-/// Effective clockwise PDF page rotation (ISO 32000-1 requires a multiple of 90).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum PageRotation {
     #[default]
@@ -183,8 +198,6 @@ impl PageRotation {
     }
 }
 
-/// Validated visible page bounds (`CropBox` or inherited `MediaBox`) and
-/// clockwise rotation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageGeometry {
     visible_box: ValidRect,
@@ -207,7 +220,6 @@ impl PageGeometry {
         self.rotation
     }
 
-    /// Normalized visible-page box `[0, 0, width, height]` after rotation.
     pub const fn local_box(self) -> ValidRect {
         let width = self.visible_box.width();
         let height = self.visible_box.height();
@@ -223,7 +235,6 @@ impl PageGeometry {
         }
     }
 
-    /// Map normalized rotated page space back to unrotated PDF user space.
     pub const fn content_matrix(self) -> [f32; 6] {
         let [left, bottom, right, top] = self.visible_box.as_array();
         match self.rotation {
@@ -234,7 +245,6 @@ impl PageGeometry {
         }
     }
 
-    /// Map a point in unrotated PDF user space into normalized rotated local space.
     pub const fn user_to_local(self, x: f32, y: f32) -> (f32, f32) {
         let [left, bottom, right, top] = self.visible_box.as_array();
         match self.rotation {
@@ -245,68 +255,92 @@ impl PageGeometry {
         }
     }
 
-    /// Resolve inherited `CropBox`, `MediaBox`, and `Rotate` for `page_id`
-    /// with cycle protection on the `/Parent` chain and indirect references.
-    pub(crate) fn from_lopdf_page(doc: &Document, page_id: ObjectId) -> Result<Self> {
-        let page_obj = doc
-            .get_object(page_id)
-            .map_err(|e| Error::Lopdf(format!("Failed to get page object: {e}")))?;
-        Self::from_lopdf_object(doc, page_obj)
+    pub(crate) fn from_hayro_page(page: &Page<'_>) -> Result<Self> {
+        Self::from_hayro_dict(page.xref(), page.raw())
     }
 
-    pub(crate) fn from_lopdf_object(doc: &Document, page_obj: &Object) -> Result<Self> {
-        let mut current = page_obj;
-        let mut visited = HashSet::new();
+    pub(crate) fn from_hayro_dict(xref: &XRef, page_dict: &Dict<'_>) -> Result<Self> {
+        let mut current = page_dict.clone();
+        let mut visited: HashSet<ObjectIdentifier> = HashSet::new();
+        let mut depth = 0_usize;
         let mut crop_box = None;
         let mut media_box = None;
         let mut rotation = None;
 
         loop {
-            let Object::Dictionary(dictionary) = current else {
-                return Err(Error::Lopdf(
-                    "Page tree object is not a dictionary".to_string(),
-                ));
-            };
+            if crop_box.is_none() && current.contains_key(b"CropBox") {
+                let raw = current
+                    .get_raw::<Object<'_>>(b"CropBox")
+                    .ok_or_else(|| Error::PdfStructure("CropBox is not an array".to_string()))?;
+                if !matches!(raw, MaybeRef::NotRef(Object::Null(_))) {
+                    crop_box = Some(parse_page_box(xref, &raw, "CropBox")?);
+                }
+            }
+            if media_box.is_none() && current.contains_key(b"MediaBox") {
+                let raw = current
+                    .get_raw::<Object<'_>>(b"MediaBox")
+                    .ok_or_else(|| Error::PdfStructure("MediaBox is not an array".to_string()))?;
+                if !matches!(raw, MaybeRef::NotRef(Object::Null(_))) {
+                    media_box = Some(parse_page_box(xref, &raw, "MediaBox")?);
+                }
+            }
+            if rotation.is_none() && current.contains_key(b"Rotate") {
+                let raw = current
+                    .get_raw::<Object<'_>>(b"Rotate")
+                    .ok_or_else(|| Error::PdfStructure("Rotate is not an integer".to_string()))?;
+                if !matches!(raw, MaybeRef::NotRef(Object::Null(_))) {
+                    rotation = Some(parse_page_rotation(xref, &raw)?);
+                }
+            }
 
-            if crop_box.is_none()
-                && let Ok(value) = dictionary.get(b"CropBox")
-            {
-                crop_box = Some(parse_page_box(doc, value, "CropBox")?);
-            }
-            if media_box.is_none()
-                && let Ok(value) = dictionary.get(b"MediaBox")
-            {
-                media_box = Some(parse_page_box(doc, value, "MediaBox")?);
-            }
-            if rotation.is_none()
-                && let Ok(value) = dictionary.get(b"Rotate")
-            {
-                rotation = Some(parse_page_rotation(doc, value)?);
-            }
-
-            match dictionary.get(b"Parent").ok() {
-                Some(Object::Reference(parent_id)) => {
-                    if !visited.insert(*parent_id) {
-                        return Err(Error::Lopdf(format!(
+            match current.get_raw::<Object<'_>>(b"Parent") {
+                Some(MaybeRef::Ref(parent_ref)) => {
+                    depth += 1;
+                    if depth > MAX_INDIRECT_CHAIN_DEPTH {
+                        return Err(Error::PdfStructure(format!(
+                            "Page Parent chain exceeded maximum depth ({MAX_INDIRECT_CHAIN_DEPTH})"
+                        )));
+                    }
+                    let parent_id = ObjectIdentifier::from(parent_ref);
+                    if !visited.insert(parent_id) {
+                        return Err(Error::PdfStructure(format!(
                             "Cycle in page Parent chain at {parent_id:?}"
                         )));
                     }
-                    current = doc.get_object(*parent_id).map_err(|error| {
-                        Error::Lopdf(format!("Failed to get Pages node {parent_id:?}: {error}"))
-                    })?;
+                    let Some(resolved) = xref.get::<Object<'_>>(parent_id) else {
+                        return Err(Error::PdfStructure(format!(
+                            "Failed to get Pages node {parent_id:?}: object not found"
+                        )));
+                    };
+                    let Object::Dict(parent_dict) = resolved else {
+                        return Err(Error::PdfStructure(
+                            "Page tree object is not a dictionary".to_string(),
+                        ));
+                    };
+                    current = parent_dict;
                 }
-                Some(_) => {
-                    return Err(Error::Lopdf(
+                Some(MaybeRef::NotRef(Object::Null(_))) | None => break,
+                Some(MaybeRef::NotRef(_)) => {
+                    return Err(Error::PdfStructure(
                         "Page Parent is not an indirect reference".to_string(),
                     ));
                 }
-                None => break,
             }
         }
 
-        let visible_box = crop_box.or(media_box).ok_or_else(|| {
-            Error::Lopdf("Page tree does not define an inherited MediaBox".to_string())
-        })?;
+        // ISO 32000-1 §14.11.2.1: visible area is CropBox clipped to MediaBox.
+        let visible_box = match (crop_box, media_box) {
+            (Some(crop), Some(media)) => crop.intersect(media).ok_or_else(|| {
+                Error::PdfStructure("CropBox does not intersect MediaBox".to_string())
+            })?,
+            (None, Some(media)) => media,
+            (Some(crop), None) => crop,
+            (None, None) => {
+                return Err(Error::PdfStructure(
+                    "Page tree does not define an inherited MediaBox".to_string(),
+                ));
+            }
+        };
         Ok(Self {
             visible_box,
             rotation: rotation.unwrap_or_default(),
@@ -314,63 +348,84 @@ impl PageGeometry {
     }
 }
 
-fn parse_page_box<'a>(doc: &'a Document, mut object: &'a Object, name: &str) -> Result<ValidRect> {
-    let mut visited = HashSet::new();
-    while let Object::Reference(object_id) = object {
-        if !visited.insert(*object_id) {
-            return Err(Error::Lopdf(format!(
-                "Cycle while resolving {name} at {object_id:?}"
+fn resolve_hayro_object<'a>(
+    xref: &'a XRef,
+    raw: &MaybeRef<Object<'a>>,
+    label: &str,
+) -> Result<Object<'a>> {
+    match raw {
+        MaybeRef::Ref(obj_ref) => {
+            let id = ObjectIdentifier::from(*obj_ref);
+            xref.get::<Object<'a>>(id).ok_or_else(|| {
+                Error::PdfStructure(format!(
+                    "Failed to resolve {label} {id:?}: object not found"
+                ))
+            })
+        }
+        MaybeRef::NotRef(object) => Ok(object.clone()),
+    }
+}
+
+fn parse_page_box(xref: &XRef, raw: &MaybeRef<Object<'_>>, name: &str) -> Result<ValidRect> {
+    let object = resolve_hayro_object(xref, raw, name)?;
+    let Object::Array(array) = object else {
+        return Err(Error::PdfStructure(format!("{name} is not an array")));
+    };
+
+    let mut parsed = [0.0_f32; 4];
+    let mut count = 0_usize;
+    for item in array.raw_iter() {
+        if count >= 4 {
+            return Err(Error::PdfStructure(format!(
+                "{name} must contain four numbers, found more than 4"
             )));
         }
-        object = doc.get_object(*object_id).map_err(|error| {
-            Error::Lopdf(format!("Failed to resolve {name} {object_id:?}: {error}"))
-        })?;
+        let resolved = resolve_hayro_object(xref, &item, name)?;
+        let Object::Number(number) = resolved else {
+            return Err(Error::PdfStructure(format!(
+                "{name} entry {} is not numeric",
+                count + 1
+            )));
+        };
+        parsed[count] = number.as_f32();
+        count += 1;
     }
-
-    let Object::Array(values) = object else {
-        return Err(Error::Lopdf(format!("{name} is not an array")));
-    };
-    if values.len() != 4 {
-        return Err(Error::Lopdf(format!(
-            "{name} must contain four numbers, found {}",
-            values.len()
+    if count != 4 {
+        return Err(Error::PdfStructure(format!(
+            "{name} must contain four numbers, found {count}"
         )));
     }
 
-    let mut parsed = [0.0_f32; 4];
-    for (index, value) in values.iter().enumerate() {
-        parsed[index] = match value {
-            #[allow(clippy::cast_precision_loss)]
-            Object::Integer(number) => *number as f32,
-            Object::Real(number) => *number,
-            _ => {
-                return Err(Error::Lopdf(format!(
-                    "{name} entry {} is not numeric",
-                    index + 1
-                )));
-            }
-        };
-    }
-    ValidRect::from_array(parsed)
-        .ok_or_else(|| Error::Lopdf(format!("{name} does not define finite positive bounds")))
+    // ISO 32000-1 §7.9.5 permits any two diagonally opposite corners; normalize
+    // to [llx, lly, urx, ury] before validating non-empty bounds.
+    let normalized = [
+        parsed[0].min(parsed[2]),
+        parsed[1].min(parsed[3]),
+        parsed[0].max(parsed[2]),
+        parsed[1].max(parsed[3]),
+    ];
+    ValidRect::from_array(normalized).ok_or_else(|| {
+        Error::PdfStructure(format!("{name} does not define finite positive bounds"))
+    })
 }
 
-fn parse_page_rotation<'a>(doc: &'a Document, mut object: &'a Object) -> Result<PageRotation> {
-    let mut visited = HashSet::new();
-    while let Object::Reference(object_id) = object {
-        if !visited.insert(*object_id) {
-            return Err(Error::Lopdf(format!(
-                "Cycle while resolving Rotate at {object_id:?}"
-            )));
-        }
-        object = doc.get_object(*object_id).map_err(|error| {
-            Error::Lopdf(format!("Failed to resolve Rotate {object_id:?}: {error}"))
-        })?;
-    }
+fn number_is_integer(number: Number) -> bool {
+    let mut buf = String::new();
+    let _ = write!(buf, "{number}");
+    !buf.bytes()
+        .any(|b| matches!(b, b'.' | b'e' | b'E' | b'N' | b'i'))
+}
 
-    let Object::Integer(rotation) = object else {
-        return Err(Error::Lopdf("Rotate is not an integer".to_string()));
+fn parse_page_rotation(xref: &XRef, raw: &MaybeRef<Object<'_>>) -> Result<PageRotation> {
+    let object = resolve_hayro_object(xref, raw, "Rotate")?;
+    let Object::Number(number) = object else {
+        return Err(Error::PdfStructure("Rotate is not an integer".to_string()));
     };
-    PageRotation::try_from_degrees(*rotation)
-        .ok_or_else(|| Error::Lopdf(format!("Rotate must be a multiple of 90, found {rotation}")))
+    if !number_is_integer(number) {
+        return Err(Error::PdfStructure("Rotate is not an integer".to_string()));
+    }
+    let rotation = number.as_i64();
+    PageRotation::try_from_degrees(rotation).ok_or_else(|| {
+        Error::PdfStructure(format!("Rotate must be a multiple of 90, found {rotation}"))
+    })
 }

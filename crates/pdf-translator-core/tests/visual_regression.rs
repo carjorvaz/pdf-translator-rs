@@ -10,10 +10,12 @@
 )]
 
 use image::{ImageFormat, RgbaImage};
-use lopdf::{Dictionary, Document as LoDocument, Object, Stream};
 use pdf_translator_core::{
     BoundingBox, OverlayOptions, PageRenderer, PdfDocument, PdfOverlay, TextColor,
-    pdf::{SourceLineStructure, TextAlignment, TranslationOverlay},
+    pdf::{
+        SourceLineStructure, TextAlignment, TranslationOverlay,
+        writer::{PdfDict, PdfDoc, PdfStream, PdfVal},
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
@@ -617,8 +619,8 @@ fn compare_goldens(expected: &Golden, actual: &Golden) {
 }
 
 fn synthetic_pdf() -> Vec<u8> {
-    let mut doc = LoDocument::with_version("1.7");
-    let pages_id = doc.new_object_id();
+    let mut doc = PdfDoc::new();
+    let pages_id = doc.alloc_id().expect("pages id");
     let mut page_ids = Vec::new();
 
     for page in PAGES {
@@ -628,49 +630,51 @@ fn synthetic_pdf() -> Vec<u8> {
             [320.0, 220.0]
         };
         let content = fixture_content(page, local_size);
-        let content_id = doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
-        let page_id = doc.add_object(Dictionary::from_iter([
-            ("Type", Object::Name(b"Page".to_vec())),
-            ("Parent", Object::Reference(pages_id)),
-            (
-                "MediaBox",
-                Object::Array(vec![0.into(), 0.into(), 360.into(), 280.into()]),
-            ),
-            (
-                "CropBox",
-                Object::Array(vec![20.into(), 30.into(), 340.into(), 250.into()]),
-            ),
-            ("Rotate", Object::Integer(page.rotation)),
-            ("Resources", Object::Dictionary(Dictionary::new())),
-            ("Contents", Object::Reference(content_id)),
-        ]));
+        let content_id = doc
+            .add_object(PdfStream::new(PdfDict::new(), content.into_bytes()))
+            .expect("content stream");
+        let page_id = doc
+            .add_object(PdfDict::from_iter([
+                ("Type", PdfVal::name(b"Page")),
+                ("Parent", PdfVal::Ref(pages_id)),
+                (
+                    "MediaBox",
+                    PdfVal::Array(vec![0.into(), 0.into(), 360.into(), 280.into()]),
+                ),
+                (
+                    "CropBox",
+                    PdfVal::Array(vec![20.into(), 30.into(), 340.into(), 250.into()]),
+                ),
+                ("Rotate", PdfVal::Int(page.rotation)),
+                ("Resources", PdfVal::Dict(PdfDict::new())),
+                ("Contents", PdfVal::Ref(content_id)),
+            ]))
+            .expect("page object");
         page_ids.push(page_id);
     }
 
-    doc.objects.insert(
+    doc.insert_object(
         pages_id,
-        Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Pages".to_vec())),
+        PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Pages")),
             (
                 "Kids",
-                Object::Array(page_ids.iter().copied().map(Object::Reference).collect()),
+                PdfVal::Array(page_ids.iter().copied().map(PdfVal::Ref).collect()),
             ),
             (
                 "Count",
-                Object::Integer(
-                    i64::try_from(page_ids.len()).expect("fixture page count fits i64"),
-                ),
+                PdfVal::Int(i64::try_from(page_ids.len()).expect("fixture page count fits i64")),
             ),
-        ])),
+        ]),
     );
-    let catalog_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Catalog".to_vec())),
-        ("Pages", Object::Reference(pages_id)),
-    ]));
-    doc.trailer.set("Root", Object::Reference(catalog_id));
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).expect("synthetic PDF should save");
-    bytes
+    let catalog_id = doc
+        .add_object(PdfDict::from_iter([
+            ("Type", PdfVal::name(b"Catalog")),
+            ("Pages", PdfVal::Ref(pages_id)),
+        ]))
+        .expect("catalog object");
+    doc.set_root(catalog_id);
+    doc.to_bytes().expect("synthetic PDF should save")
 }
 
 fn fixture_content(page: &PageSpec, local_size: [f32; 2]) -> String {

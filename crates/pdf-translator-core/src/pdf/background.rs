@@ -1,9 +1,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use hayro_syntax::page::Page;
 use tracing::info_span;
 
-use super::document::parse_unencrypted_pdf;
+use super::document::{PdfDocument, parse_unencrypted_pdf};
 use super::geometry::ValidRect;
 use super::page_index::PageIndex;
 use super::render::{PageSize, render_hayro_page_rgb_sized};
@@ -19,10 +20,8 @@ const MAX_P90_DEVIATION: u8 = 12;
 const MIN_INLIER_PERCENT: usize = 75;
 const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 
-/// Maximum outward expansion (in PDF points) when an OCR or tight source box
-/// clips foreground ink ascenders, descenders, diacritics, or serifs. Kept
-/// strictly below 4 pt so clean neighbor marks separated by >= 4 pt are never
-/// encroached upon.
+// Strictly below 4 pt so clean neighbor marks separated by >= 4 pt are never
+// encroached upon by ink-aware cover expansion.
 pub(super) const MAX_INK_EXPAND_PT: f32 = 3.0;
 const INK_LUMA_DROP: u32 = 24;
 const INK_CHROMA_DISTANCE: u8 = 44;
@@ -37,13 +36,49 @@ pub(super) struct ExpandLimits {
     pub bottom: f32,
 }
 
-/// One opaque raster of the visible page used to pick cover fill colors and
-/// detect foreground ink clipped at tight source-box boundaries.
-///
-/// Covers sample a narrow perimeter ring outside the source text rect and
-/// accept a solid color only when that ring has a dominant low-variance
-/// cluster; high-variance illustrations fall back to white.
-pub(super) struct PageBackground {
+#[derive(Debug, Clone, Copy)]
+struct RingStrips {
+    strips: [(i32, i32, i32, i32); 4],
+}
+
+impl RingStrips {
+    fn from_bounds(outer: (i32, i32, i32, i32), inner: (i32, i32, i32, i32)) -> Self {
+        let (x_start, x_end, y_start, y_end) = outer;
+        let (left, right, top, bottom) = inner;
+        let band_top = top.clamp(y_start, y_end);
+        let band_bottom = bottom.clamp(y_start, y_end);
+        let band_left = left.clamp(x_start, x_end);
+        let band_right = right.clamp(x_start, x_end);
+        Self {
+            strips: [
+                (x_start, x_end, y_start, band_top),
+                (x_start, x_end, band_bottom, y_end),
+                (x_start, band_left, band_top, band_bottom),
+                (band_right, x_end, band_top, band_bottom),
+            ],
+        }
+    }
+
+    #[inline]
+    fn for_each_pixel(self, width: usize, rgb: &[u8], mut f: impl FnMut([u8; 3])) {
+        for (x0, x1, y0, y1) in self.strips {
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            #[allow(clippy::cast_sign_loss)]
+            let (x0_u, x1_u, y0_u, y1_u) = (x0 as usize, x1 as usize, y0 as usize, y1 as usize);
+            for y in y0_u..y1_u {
+                let row_start = (y * width + x0_u) * 3;
+                let row_end = (y * width + x1_u) * 3;
+                for px in rgb[row_start..row_end].chunks_exact(3) {
+                    f([px[0], px[1], px[2]]);
+                }
+            }
+        }
+    }
+}
+
+pub struct PageBackground {
     width: u32,
     height: u32,
     rgb: Vec<u8>,
@@ -51,7 +86,28 @@ pub(super) struct PageBackground {
 }
 
 impl PageBackground {
+    pub fn render_from_doc(doc: &PdfDocument, page_index: PageIndex) -> Result<Self> {
+        let validated = doc.page_index(page_index.as_usize())?;
+        let page = doc.hayro_page(validated)?;
+        Self::render_from_hayro_page(page, validated)
+    }
+
     pub fn render(pdf_bytes: &[u8], page_index: PageIndex) -> Result<Self> {
+        let page_num = page_index.as_usize();
+        let pdf = parse_unencrypted_pdf(Arc::new(pdf_bytes.to_vec())).map_err(|error| {
+            Error::PdfRender {
+                page: page_num,
+                reason: format!("Failed to open page for background sampling: {error}"),
+            }
+        })?;
+        let page = pdf.pages().get(page_num).ok_or_else(|| Error::PdfRender {
+            page: page_num,
+            reason: "Background sampling page index out of bounds".to_string(),
+        })?;
+        Self::render_from_hayro_page(page, page_index)
+    }
+
+    fn render_from_hayro_page(page: &Page<'_>, page_index: PageIndex) -> Result<Self> {
         let page_num = page_index.as_usize();
         let span = info_span!(
             "bg_sample",
@@ -63,16 +119,6 @@ impl PageBackground {
         let _guard = span.enter();
         let started = Instant::now();
 
-        let pdf = parse_unencrypted_pdf(Arc::new(pdf_bytes.to_vec())).map_err(|error| {
-            Error::PdfRender {
-                page: page_num,
-                reason: format!("Failed to open page for background sampling: {error}"),
-            }
-        })?;
-        let page = pdf.pages().get(page_num).ok_or_else(|| Error::PdfRender {
-            page: page_num,
-            reason: "Background sampling page index out of bounds".to_string(),
-        })?;
         let (page_width, page_height) = page.render_dimensions();
         let scale = raster_scale(page_width, page_height)?;
 
@@ -112,54 +158,143 @@ impl PageBackground {
             .map_or(WHITE, |color| color.map(|ch| f32::from(ch) / 255.0))
     }
 
+    pub(super) fn resolve_cover_with_ink(
+        &self,
+        bbox: ValidRect,
+        limits: ExpandLimits,
+        page_width: f32,
+        page_height: f32,
+    ) -> (ValidRect, [f32; 3]) {
+        if self.scale <= 0.0 || !self.scale.is_finite() {
+            return (bbox, WHITE);
+        }
+        let Some(bg) = self.confident_cover_rgb_u8(bbox) else {
+            return (bbox, WHITE);
+        };
+        let expanded = self.expand_with_bg(bbox, limits, bg);
+        if expanded == bbox {
+            return (bbox, bg.map(|ch| f32::from(ch) / 255.0));
+        }
+        let clipped = expanded.clip_to(page_width, page_height).unwrap_or(bbox);
+        let fill_rgb = if clipped == bbox {
+            bg.map(|ch| f32::from(ch) / 255.0)
+        } else {
+            self.cover_rgb(clipped)
+        };
+        (clipped, fill_rgb)
+    }
+
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap,
         clippy::cast_sign_loss
-    )] // Coordinates are clamped to the raster bounds before indexing.
+    )] // Coordinates are clamped to raster bounds before slicing.
     fn confident_cover_rgb_u8(&self, bbox: ValidRect) -> Option<[u8; 3]> {
         let left = (bbox.x0() * self.scale).floor() as i32;
         let top = (bbox.y0() * self.scale).floor() as i32;
         let right = (bbox.x1() * self.scale).ceil() as i32;
         let bottom = (bbox.y1() * self.scale).ceil() as i32;
         let ring = (SAMPLE_RING_POINTS * self.scale).ceil().max(1.0) as i32;
-        // Clamp ring bounds with saturating arithmetic so extreme bboxes cannot
-        // wrap negative or iterate outside the raster.
         let y_start = top.saturating_sub(ring).max(0);
         let y_end = bottom.saturating_add(ring).min(self.height as i32);
         let x_start = left.saturating_sub(ring).max(0);
         let x_end = right.saturating_add(ring).min(self.width as i32);
-        let mut samples = Vec::new();
-        for y in y_start..y_end {
-            for x in x_start..x_end {
-                let in_horizontal_ring = x < left || x >= right;
-                let in_vertical_ring = y < top || y >= bottom;
-                if !(in_horizontal_ring || in_vertical_ring) {
-                    continue;
-                }
-                samples.push(self.pixel(x, y));
-            }
+        if x_start >= x_end || y_start >= y_end {
+            return None;
         }
-        confident_color_u8(&samples)
+        let strips =
+            RingStrips::from_bounds((x_start, x_end, y_start, y_end), (left, right, top, bottom));
+        let width = self.width as usize;
+
+        let mut hist_r = [0_u32; 256];
+        let mut hist_g = [0_u32; 256];
+        let mut hist_b = [0_u32; 256];
+        let mut min_r = u8::MAX;
+        let mut max_r = 0_u8;
+        let mut min_g = u8::MAX;
+        let mut max_g = 0_u8;
+        let mut min_b = u8::MAX;
+        let mut max_b = 0_u8;
+        let mut total = 0_usize;
+        strips.for_each_pixel(width, &self.rgb, |px| {
+            let [r, g, b] = px;
+            hist_r[usize::from(r)] += 1;
+            hist_g[usize::from(g)] += 1;
+            hist_b[usize::from(b)] += 1;
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+            min_g = min_g.min(g);
+            max_g = max_g.max(g);
+            min_b = min_b.min(b);
+            max_b = max_b.max(b);
+            total += 1;
+        });
+        if total < MIN_SAMPLES {
+            return None;
+        }
+        if min_r == max_r && min_g == max_g && min_b == max_b {
+            return Some([min_r, min_g, min_b]);
+        }
+
+        let half = total / 2;
+        let initial = [
+            hist_quantile(&hist_r, half),
+            hist_quantile(&hist_g, half),
+            hist_quantile(&hist_b, half),
+        ];
+
+        // When every channel spans at most MAX_P90_DEVIATION (<= INLIER_DISTANCE),
+        // every pixel is an inlier and p90 deviation is bounded by MAX_P90_DEVIATION.
+        if max_r - min_r <= MAX_P90_DEVIATION
+            && max_g - min_g <= MAX_P90_DEVIATION
+            && max_b - min_b <= MAX_P90_DEVIATION
+        {
+            return Some(initial);
+        }
+
+        let mut inlier_r = [0_u32; 256];
+        let mut inlier_g = [0_u32; 256];
+        let mut inlier_b = [0_u32; 256];
+        let mut inlier_count = 0_usize;
+        strips.for_each_pixel(width, &self.rgb, |px| {
+            if color_distance(px, initial) <= INLIER_DISTANCE {
+                inlier_r[usize::from(px[0])] += 1;
+                inlier_g[usize::from(px[1])] += 1;
+                inlier_b[usize::from(px[2])] += 1;
+                inlier_count += 1;
+            }
+        });
+        if inlier_count * 100 < total * MIN_INLIER_PERCENT {
+            return None;
+        }
+
+        let inlier_half = inlier_count / 2;
+        let color = [
+            hist_quantile(&inlier_r, inlier_half),
+            hist_quantile(&inlier_g, inlier_half),
+            hist_quantile(&inlier_b, inlier_half),
+        ];
+
+        let mut dev_hist = [0_u32; 256];
+        strips.for_each_pixel(width, &self.rgb, |px| {
+            if color_distance(px, initial) <= INLIER_DISTANCE {
+                dev_hist[usize::from(color_distance(px, color))] += 1;
+            }
+        });
+        let p90 = hist_quantile(&dev_hist, (inlier_count - 1) * 9 / 10);
+        if p90 > MAX_P90_DEVIATION {
+            return None;
+        }
+        Some(color)
     }
 
-    /// Expand a tight source box outward only where foreground ink strokes
-    /// (ascenders, diacritics, descenders, trailing serifs) protrude across
-    /// the edge and terminate cleanly within `limits` on a uniform background.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap,
         clippy::cast_precision_loss,
         clippy::cast_sign_loss
     )] // All pixel coordinates are clamped strictly within [0, width/height).
-    pub fn expand_cover_for_ink(&self, bbox: ValidRect, limits: ExpandLimits) -> ValidRect {
-        if self.scale <= 0.0 || !self.scale.is_finite() {
-            return bbox;
-        }
-        let Some(bg) = self.confident_cover_rgb_u8(bbox) else {
-            return bbox;
-        };
-
+    fn expand_with_bg(&self, bbox: ValidRect, limits: ExpandLimits, bg: [u8; 3]) -> ValidRect {
         let img_w = self.width as i32;
         let img_h = self.height as i32;
         let left_px = (bbox.x0() * self.scale).floor().clamp(0.0, img_w as f32) as i32;
@@ -176,19 +311,42 @@ impl PageBackground {
             (limits.bottom.clamp(0.0, MAX_INK_EXPAND_PT) * self.scale).floor() as i32;
         let max_left_px = (limits.left.clamp(0.0, MAX_INK_EXPAND_PT) * self.scale).floor() as i32;
         let max_right_px = (limits.right.clamp(0.0, MAX_INK_EXPAND_PT) * self.scale).floor() as i32;
+        let bg_luma = luma(bg);
 
         let expand_top_px =
-            self.scan_vertical_edge(top_px - 1, -1, max_top_px, left_px, right_px, bg);
+            self.scan_vertical_edge(top_px - 1, -1, max_top_px, left_px, right_px, bg, bg_luma);
         let expand_bottom_px =
-            self.scan_vertical_edge(bottom_px, 1, max_bottom_px, left_px, right_px, bg);
+            self.scan_vertical_edge(bottom_px, 1, max_bottom_px, left_px, right_px, bg, bg_luma);
 
         let eff_top_px = (top_px - expand_top_px).max(0);
         let eff_bottom_px = (bottom_px + expand_bottom_px).min(img_h);
 
-        let expand_left_px =
-            self.scan_horizontal_edge(left_px - 1, -1, max_left_px, eff_top_px, eff_bottom_px, bg);
-        let expand_right_px =
-            self.scan_horizontal_edge(right_px, 1, max_right_px, eff_top_px, eff_bottom_px, bg);
+        let expand_left_px = self.scan_horizontal_edge(
+            left_px - 1,
+            -1,
+            max_left_px,
+            eff_top_px,
+            eff_bottom_px,
+            bg,
+            bg_luma,
+        );
+        let expand_right_px = self.scan_horizontal_edge(
+            right_px,
+            1,
+            max_right_px,
+            eff_top_px,
+            eff_bottom_px,
+            bg,
+            bg_luma,
+        );
+
+        if expand_top_px == 0
+            && expand_bottom_px == 0
+            && expand_left_px == 0
+            && expand_right_px == 0
+        {
+            return bbox;
+        }
 
         let delta_top = if expand_top_px > 0 {
             (expand_top_px as f32 / self.scale + EXPAND_CLEARANCE_PT).min(limits.top)
@@ -233,6 +391,7 @@ impl PageBackground {
         x0: i32,
         x1: i32,
         bg: [u8; 3],
+        bg_luma: u32,
     ) -> i32 {
         if max_steps <= 0 {
             return 0;
@@ -248,11 +407,11 @@ impl PageBackground {
             if y < 0 || y >= img_h {
                 break;
             }
-            let has_ink = (x0..x1).any(|x| is_foreground_ink(self.pixel(x, y), bg));
+            let has_ink = (x0..x1).any(|x| is_foreground_ink(self.pixel(x, y), bg, bg_luma));
             if has_ink {
-                // Reject page-spanning border rules that continue beyond both sides.
-                let extends_left = x0 >= 3 && is_foreground_ink(self.pixel(x0 - 3, y), bg);
-                let extends_right = x1 + 2 < img_w && is_foreground_ink(self.pixel(x1 + 2, y), bg);
+                let extends_left = x0 >= 3 && is_foreground_ink(self.pixel(x0 - 3, y), bg, bg_luma);
+                let extends_right =
+                    x1 + 2 < img_w && is_foreground_ink(self.pixel(x1 + 2, y), bg, bg_luma);
                 if extends_left && extends_right {
                     break;
                 }
@@ -270,12 +429,12 @@ impl PageBackground {
             return 0;
         }
 
-        // Verify the protruding stroke actually ends inside the allowed budget
-        // rather than colliding with an illustration or border outside.
+        // Verify the protruding stroke ends inside the allowed budget rather
+        // than colliding with an outside illustration or border.
         let check_y = start_y + furthest_ink_step * step_y;
         if check_y >= 0
             && check_y < img_h
-            && (x0..x1).any(|x| is_foreground_ink(self.pixel(x, check_y), bg))
+            && (x0..x1).any(|x| is_foreground_ink(self.pixel(x, check_y), bg, bg_luma))
         {
             return 0;
         }
@@ -296,6 +455,7 @@ impl PageBackground {
         y0: i32,
         y1: i32,
         bg: [u8; 3],
+        bg_luma: u32,
     ) -> i32 {
         if max_steps <= 0 {
             return 0;
@@ -311,10 +471,12 @@ impl PageBackground {
             if x < 0 || x >= img_w {
                 break;
             }
-            let has_ink = (y0..y1).any(|y| is_foreground_ink(self.pixel(x, y), bg));
+            let has_ink = (y0..y1).any(|y| is_foreground_ink(self.pixel(x, y), bg, bg_luma));
             if has_ink {
-                let extends_above = y0 >= 3 && is_foreground_ink(self.pixel(x, y0 - 3), bg);
-                let extends_below = y1 + 2 < img_h && is_foreground_ink(self.pixel(x, y1 + 2), bg);
+                let extends_above =
+                    y0 >= 3 && is_foreground_ink(self.pixel(x, y0 - 3), bg, bg_luma);
+                let extends_below =
+                    y1 + 2 < img_h && is_foreground_ink(self.pixel(x, y1 + 2), bg, bg_luma);
                 if extends_above && extends_below {
                     break;
                 }
@@ -335,7 +497,7 @@ impl PageBackground {
         let check_x = start_x + furthest_ink_step * step_x;
         if check_x >= 0
             && check_x < img_w
-            && (y0..y1).any(|y| is_foreground_ink(self.pixel(check_x, y), bg))
+            && (y0..y1).any(|y| is_foreground_ink(self.pixel(check_x, y), bg, bg_luma))
         {
             return 0;
         }
@@ -343,6 +505,7 @@ impl PageBackground {
         furthest_ink_step
     }
 
+    #[inline]
     #[allow(clippy::cast_sign_loss)]
     fn pixel(&self, x: i32, y: i32) -> [u8; 3] {
         let index = (y as usize * self.width as usize + x as usize) * 3;
@@ -350,12 +513,13 @@ impl PageBackground {
     }
 }
 
+#[inline]
 fn luma(rgb: [u8; 3]) -> u32 {
     (u32::from(rgb[0]) * 299 + u32::from(rgb[1]) * 587 + u32::from(rgb[2]) * 114) / 1000
 }
 
-fn is_foreground_ink(pixel: [u8; 3], bg: [u8; 3]) -> bool {
-    let bg_luma = luma(bg);
+#[inline]
+fn is_foreground_ink(pixel: [u8; 3], bg: [u8; 3], bg_luma: u32) -> bool {
     let px_luma = luma(pixel);
     bg_luma.saturating_sub(px_luma) >= INK_LUMA_DROP
         || (px_luma < bg_luma && color_distance(pixel, bg) >= INK_CHROMA_DISTANCE)
@@ -376,49 +540,23 @@ fn raster_scale(width: f32, height: f32) -> Result<f32> {
     Ok(area_scale.min(width_scale).min(height_scale).min(2.0) as f32)
 }
 
-fn confident_color_u8(samples: &[[u8; 3]]) -> Option<[u8; 3]> {
-    if samples.len() < MIN_SAMPLES {
-        return None;
-    }
-    let initial = median_rgb(samples);
-    let inliers: Vec<[u8; 3]> = samples
-        .iter()
-        .copied()
-        .filter(|sample| color_distance(*sample, initial) <= INLIER_DISTANCE)
-        .collect();
-    if inliers.len() * 100 < samples.len() * MIN_INLIER_PERCENT {
-        return None;
-    }
-    let color = median_rgb(&inliers);
-    let mut deviations: Vec<u8> = inliers
-        .iter()
-        .map(|sample| color_distance(*sample, color))
-        .collect();
-    deviations.sort_unstable();
-    let p90 = deviations[(deviations.len() - 1) * 9 / 10];
-    if p90 > MAX_P90_DEVIATION {
-        return None;
-    }
-    Some(color)
-}
-
-fn median_rgb(samples: &[[u8; 3]]) -> [u8; 3] {
-    let mut channels = [Vec::new(), Vec::new(), Vec::new()];
-    for sample in samples {
-        for (channel, value) in channels.iter_mut().zip(sample) {
-            channel.push(*value);
+#[inline]
+fn hist_quantile(hist: &[u32; 256], target_idx: usize) -> u8 {
+    let mut seen = 0_usize;
+    for (value, &count) in hist.iter().enumerate() {
+        seen += count as usize;
+        if seen > target_idx {
+            #[allow(clippy::cast_possible_truncation)]
+            return value as u8;
         }
     }
-    channels.each_mut().map(|channel| {
-        channel.sort_unstable();
-        channel[channel.len() / 2]
-    })
+    255
 }
 
+#[inline]
 fn color_distance(left: [u8; 3], right: [u8; 3]) -> u8 {
-    left.into_iter()
-        .zip(right)
-        .map(|(left, right)| left.abs_diff(right))
-        .max()
-        .unwrap_or(0)
+    left[0]
+        .abs_diff(right[0])
+        .max(left[1].abs_diff(right[1]))
+        .max(left[2].abs_diff(right[2]))
 }

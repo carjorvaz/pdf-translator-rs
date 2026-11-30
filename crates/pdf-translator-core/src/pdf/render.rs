@@ -10,8 +10,6 @@ use hayro_interpret::{InterpreterSettings, TransformExt, kurbo::Affine};
 use hayro_syntax::page::Page;
 use image::{ImageEncoder, RgbImage, RgbaImage};
 use tracing::info_span;
-#[cfg(feature = "webp")]
-use webp::Encoder as WebpEncoder;
 
 use super::document::{PdfDocument, parse_unencrypted_pdf};
 use super::page_index::PageIndex;
@@ -93,17 +91,44 @@ fn validated_page_size(page: &Page<'_>, scale: f32, page_num: usize) -> Result<P
     Ok(PageSize { width, height })
 }
 
-fn render_hayro_page_rgb(page: &Page<'_>, scale: f32, page_num: usize) -> Result<RgbImage> {
+fn render_hayro_page_rgb_with_cache<'a>(
+    page: &'a Page<'a>,
+    cache: &RenderCache<'a>,
+    scale: f32,
+    page_num: usize,
+) -> Result<RgbImage> {
     let size = validated_page_size(page, scale, page_num)?;
-    render_hayro_page_rgb_sized(page, scale, size, page_num)
+    render_hayro_page_rgb_sized_with_cache(page, cache, scale, size, page_num)
 }
 
-pub(super) fn render_hayro_page_rgb_sized(
-    page: &Page<'_>,
+pub(super) fn render_hayro_page_rgb_sized<'a>(
+    page: &'a Page<'a>,
     scale: f32,
     size: PageSize,
     page_num: usize,
 ) -> Result<RgbImage> {
+    let cache = RenderCache::new();
+    render_hayro_page_rgb_sized_with_cache(page, &cache, scale, size, page_num)
+}
+
+fn render_hayro_page_rgb_sized_with_cache<'a>(
+    page: &'a Page<'a>,
+    cache: &RenderCache<'a>,
+    scale: f32,
+    size: PageSize,
+    page_num: usize,
+) -> Result<RgbImage> {
+    let span = info_span!(
+        "hayro_rasterize",
+        page = page_num,
+        width = size.width,
+        height = size.height,
+        scale,
+        duration_ms = tracing::field::Empty,
+    );
+    let _guard = span.enter();
+    let started = Instant::now();
+
     let width_u16 = u16::try_from(size.width).map_err(|_| Error::PdfRender {
         page: page_num,
         reason: format!("Raster width {} exceeds u16 range", size.width),
@@ -113,14 +138,13 @@ pub(super) fn render_hayro_page_rgb_sized(
         reason: format!("Raster height {} exceeds u16 range", size.height),
     })?;
 
-    let cache = RenderCache::new();
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
     let mut ctx = RenderContext::new(width_u16, height_u16);
     let transform = Affine::scale(f64::from(scale)) * page.initial_transform(true).to_kurbo();
     render_into(
         page,
-        &cache,
+        cache,
         &interpreter_settings,
         &render_settings,
         &mut ctx,
@@ -154,14 +178,30 @@ pub(super) fn render_hayro_page_rgb_sized(
         }
     };
 
-    RgbImage::from_raw(size.width, size.height, rgb_pixels).ok_or_else(|| Error::PdfRender {
-        page: page_num,
-        reason: "Failed to create RGB image buffer".to_string(),
-    })
+    let image = RgbImage::from_raw(size.width, size.height, rgb_pixels).ok_or_else(|| {
+        Error::PdfRender {
+            page: page_num,
+            reason: "Failed to create RGB image buffer".to_string(),
+        }
+    })?;
+    span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+    Ok(image)
 }
 
 fn encode_rgb_png(img: &RgbImage, page_num: usize) -> Result<Vec<u8>> {
-    let mut png_data = Vec::new();
+    let span = info_span!(
+        "image_encode",
+        page = page_num,
+        format = "png",
+        width = img.width(),
+        height = img.height(),
+        bytes = tracing::field::Empty,
+        duration_ms = tracing::field::Empty,
+    );
+    let _guard = span.enter();
+    let started = Instant::now();
+
+    let mut png_data = Vec::with_capacity(64 * 1024);
     let encoder = image::codecs::png::PngEncoder::new_with_quality(
         &mut png_data,
         image::codecs::png::CompressionType::Fast,
@@ -178,36 +218,66 @@ fn encode_rgb_png(img: &RgbImage, page_num: usize) -> Result<Vec<u8>> {
             page: page_num,
             reason: format!("Failed to encode PNG: {e}"),
         })?;
+
+    span.record("bytes", png_data.len());
+    span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
     Ok(png_data)
 }
 
 #[cfg(feature = "webp")]
 fn encode_rgb_webp(img: &RgbImage, page_num: usize) -> Result<Vec<u8>> {
-    let encoder = WebpEncoder::from_rgb(img.as_raw(), img.width(), img.height());
-    let webp_data = encoder
-        .encode_simple(false, 85.0)
+    let span = info_span!(
+        "image_encode",
+        page = page_num,
+        format = "webp",
+        width = img.width(),
+        height = img.height(),
+        bytes = tracing::field::Empty,
+        duration_ms = tracing::field::Empty,
+    );
+    let _guard = span.enter();
+    let started = Instant::now();
+
+    let mut output = Vec::with_capacity(64 * 1024);
+    let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut output);
+    encoder
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgb8,
+        )
         .map_err(|e| Error::PdfRender {
             page: page_num,
-            reason: format!("Failed to encode WebP: {e:?}"),
+            reason: format!("Failed to encode WebP: {e}"),
         })?;
-    Ok(webp_data.to_vec())
+
+    span.record("bytes", output.len());
+    span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+    Ok(output)
 }
 
 pub struct PageRenderer<'a> {
     pub doc: &'a PdfDocument,
     pub scale: f32,
+    cache: RenderCache<'a>,
 }
 
 impl<'a> PageRenderer<'a> {
-    pub const fn new(doc: &'a PdfDocument) -> Self {
+    pub fn new(doc: &'a PdfDocument) -> Self {
         Self {
             doc,
             scale: DEFAULT_RENDER_SCALE,
+            cache: RenderCache::new(),
         }
     }
 
-    pub const fn with_scale(doc: &'a PdfDocument, scale: f32) -> Self {
-        Self { doc, scale }
+    pub fn with_scale(doc: &'a PdfDocument, scale: f32) -> Self {
+        Self {
+            doc,
+            scale,
+            cache: RenderCache::new(),
+        }
     }
 
     pub fn page_size(&self, page: PageIndex) -> Result<PageSize> {
@@ -216,14 +286,12 @@ impl<'a> PageRenderer<'a> {
         validated_page_size(hayro_page, self.scale, page_index.as_usize())
     }
 
-    /// Render a page directly to an opaque 3-channel RGB image buffer.
     pub fn render_page_rgb(&self, page: PageIndex) -> Result<RgbImage> {
         let page_index = self.doc.page_index(page.as_usize())?;
         let hayro_page = self.doc.hayro_page(page_index)?;
-        render_hayro_page_rgb(hayro_page, self.scale, page_index.as_usize())
+        render_hayro_page_rgb_with_cache(hayro_page, &self.cache, self.scale, page_index.as_usize())
     }
 
-    /// Render a page to an RGBA image buffer (opaque alpha = 255).
     pub fn render_page(&self, page: PageIndex) -> Result<RgbaImage> {
         let rgb = self.render_page_rgb(page)?;
         let width = rgb.width();
@@ -262,7 +330,6 @@ impl<'a> PageRenderer<'a> {
         Ok(png_data)
     }
 
-    /// Render a page to lossy WebP bytes (quality 85) directly from RGB.
     #[cfg(feature = "webp")]
     pub fn render_page_webp(&self, page: PageIndex) -> Result<Vec<u8>> {
         let page_index = self.doc.page_index(page.as_usize())?;
@@ -288,33 +355,89 @@ impl<'a> PageRenderer<'a> {
 }
 
 pub fn render_page_from_bytes(pdf_bytes: &[u8], page: PageIndex, scale: f32) -> Result<Vec<u8>> {
-    let pdf = parse_unencrypted_pdf(Arc::new(pdf_bytes.to_vec()))?;
+    render_page_from_owned_bytes(pdf_bytes.to_vec(), page, scale)
+}
+
+fn render_page_from_owned_bytes(
+    pdf_bytes: Vec<u8>,
+    page: PageIndex,
+    scale: f32,
+) -> Result<Vec<u8>> {
     let page_num = page.as_usize();
+    let span = info_span!(
+        "render_page",
+        page = page_num,
+        scale,
+        format = "png",
+        bytes = tracing::field::Empty,
+        duration_ms = tracing::field::Empty,
+    );
+    let _guard = span.enter();
+    let started = Instant::now();
+
+    let pdf = parse_unencrypted_pdf(Arc::new(pdf_bytes))?;
     let total = pdf.pages().len();
     let hayro_page = pdf.pages().get(page_num).ok_or(Error::PdfInvalidPage {
         page: page_num,
         total,
     })?;
-    let img = render_hayro_page_rgb(hayro_page, scale, page_num)?;
-    encode_rgb_png(&img, page_num)
+    let cache = RenderCache::new();
+    let img = render_hayro_page_rgb_with_cache(hayro_page, &cache, scale, page_num)?;
+    let output = encode_rgb_png(&img, page_num)?;
+
+    span.record("bytes", output.len());
+    span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+    Ok(output)
 }
 
-/// Render page 0 of a standalone single-page PDF to PNG in one parse without
-/// SHA-256 hashing.
 pub fn render_single_page_png(pdf_bytes: &[u8], scale: f32) -> Result<Vec<u8>> {
-    render_page_from_bytes(pdf_bytes, PageIndex::new(0), scale)
+    render_single_page_png_owned(pdf_bytes.to_vec(), scale)
 }
 
-/// Render page 0 of a standalone single-page PDF to lossy WebP (quality 85) in
-/// one parse without SHA-256 hashing.
+pub fn render_single_page_png_owned(pdf_bytes: Vec<u8>, scale: f32) -> Result<Vec<u8>> {
+    let span = info_span!(
+        "render_single_page_png",
+        scale,
+        bytes = tracing::field::Empty,
+        duration_ms = tracing::field::Empty,
+    );
+    let _guard = span.enter();
+    let started = Instant::now();
+
+    let output = render_page_from_owned_bytes(pdf_bytes, PageIndex::new(0), scale)?;
+
+    span.record("bytes", output.len());
+    span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+    Ok(output)
+}
+
 #[cfg(feature = "webp")]
 pub fn render_single_page_webp(pdf_bytes: &[u8], scale: f32) -> Result<Vec<u8>> {
-    let pdf = parse_unencrypted_pdf(Arc::new(pdf_bytes.to_vec()))?;
+    render_single_page_webp_owned(pdf_bytes.to_vec(), scale)
+}
+
+#[cfg(feature = "webp")]
+pub fn render_single_page_webp_owned(pdf_bytes: Vec<u8>, scale: f32) -> Result<Vec<u8>> {
+    let span = info_span!(
+        "render_single_page_webp",
+        scale,
+        bytes = tracing::field::Empty,
+        duration_ms = tracing::field::Empty,
+    );
+    let _guard = span.enter();
+    let started = Instant::now();
+
+    let pdf = parse_unencrypted_pdf(Arc::new(pdf_bytes))?;
     let total = pdf.pages().len();
     let hayro_page = pdf
         .pages()
         .first()
         .ok_or(Error::PdfInvalidPage { page: 0, total })?;
-    let img = render_hayro_page_rgb(hayro_page, scale, 0)?;
-    encode_rgb_webp(&img, 0)
+    let cache = RenderCache::new();
+    let img = render_hayro_page_rgb_with_cache(hayro_page, &cache, scale, 0)?;
+    let output = encode_rgb_webp(&img, 0)?;
+
+    span.record("bytes", output.len());
+    span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+    Ok(output)
 }

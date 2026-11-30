@@ -11,49 +11,29 @@ categories.workspace = true
 
 [features]
 default = ["webp"]
-webp = ["dep:webp"]
+webp = ["image/webp"]
 
 [dependencies]
-# Async runtime
 tokio = { workspace = true }
-
-# Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
-
-# Error handling
 thiserror = { workspace = true }
 
-# PDF processing
 hayro = { workspace = true }
 hayro-interpret = { workspace = true }
 hayro-syntax = { workspace = true }
-lopdf = { workspace = true }
+flate2 = { workspace = true }
 image = { workspace = true }
-webp = { workspace = true, optional = true }
 
-# HTTP client
 reqwest = { workspace = true }
-
-# Caching
-moka = { workspace = true }
-
-# Config
 toml = { workspace = true }
-
-# Async utilities
-async-trait = { workspace = true }
 futures = { workspace = true }
-
-# Logging
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-# Misc
 bytes = { workspace = true }
 sha2 = { workspace = true }
 
-# Font handling
 skrifa = { workspace = true }
 unicode-segmentation = { workspace = true }
 harfrust = { workspace = true }
@@ -65,7 +45,7 @@ unicode-script = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["net", "io-util", "test-util"] }
 tempfile = { workspace = true }
 
 [[bench]]

@@ -1,5 +1,3 @@
-//! Single-page translation and validated prefetch routes.
-
 use std::sync::Arc;
 
 use askama::Template;
@@ -12,16 +10,16 @@ use axum::{
 use tracing::Instrument;
 
 use super::TranslateForm;
-use crate::helpers::{OneBasedPage, OptionExt, ResultExt, RouteResult, ZeroBasedPage};
+use crate::helpers::{OneBasedPage, OptionExt, ResultExt, RouteResult, SessionId, ZeroBasedPage};
 use crate::state::{AppState, TranslatePageError, TranslatePageOutcome};
 use crate::templates::TranslateResultTemplate;
 
 pub async fn translate_page(
     State(state): State<Arc<AppState>>,
-    Path((session_id, url_page)): Path<(String, OneBasedPage)>,
+    Path((session_id, url_page)): Path<(SessionId, OneBasedPage)>,
     Form(form): Form<TranslateForm>,
 ) -> RouteResult<Response> {
-    let force = form.force.is_some();
+    let force = form.is_forced();
     let span = tracing::info_span!(
         "translate_page",
         %session_id,
@@ -30,7 +28,7 @@ pub async fn translate_page(
     );
     async move {
         let session = state
-            .get_session(&session_id)
+            .get_session(session_id)
             .or_not_found("Session not found")?;
         let page = url_page.into_page_index(session.document())?;
 
@@ -85,12 +83,12 @@ fn render_result(template: &TranslateResultTemplate) -> RouteResult<Response> {
 
 pub async fn prefetch_page(
     State(state): State<Arc<AppState>>,
-    Path((session_id, page)): Path<(String, ZeroBasedPage)>,
+    Path((session_id, page)): Path<(SessionId, ZeroBasedPage)>,
 ) -> RouteResult<StatusCode> {
     let span = tracing::info_span!("prefetch_page", %session_id, page = page.get());
     async move {
         let session = state
-            .get_session(&session_id)
+            .get_session(session_id)
             .or_not_found("Session not found")?;
         let page_index = page.into_page_index(session.document())?;
         if !session.prefetch_page(page_index) {

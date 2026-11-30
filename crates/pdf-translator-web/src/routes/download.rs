@@ -1,5 +1,3 @@
-//! Combined translated PDF download route.
-
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -12,7 +10,7 @@ use axum::{
 use futures::stream::{self, StreamExt, TryStreamExt};
 use tracing::{Instrument, error};
 
-use crate::helpers::{OptionExt, ResultExt, RouteResult};
+use crate::helpers::{OptionExt, ResultExt, RouteResult, SessionId, spawn_blocking_traced};
 use crate::state::AppState;
 
 const PAGE_READ_ERROR: &str = "Failed to read translated page";
@@ -85,12 +83,12 @@ pub fn content_disposition(filename: &str) -> String {
 
 pub async fn download_pdf(
     State(state): State<Arc<AppState>>,
-    Path(session_id): Path<String>,
+    Path(session_id): Path<SessionId>,
 ) -> RouteResult<Response> {
     let span = tracing::info_span!("download_pdf", %session_id);
     async move {
         let session = state
-            .get_session(&session_id)
+            .get_session(session_id)
             .or_not_found("Session not found")?;
 
         let snapshot = session
@@ -138,7 +136,6 @@ pub async fn download_pdf(
         let mut indexed_pages: Vec<(usize, Vec<u8>)> = stream::iter(read_targets)
             .map(|(index, path)| {
                 let page_fs = Arc::clone(&page_fs);
-                let session_id = session_id.clone();
                 async move {
                     let data = page_fs.read_file(path).await.map_err(|read_error| {
                         error!(
@@ -158,8 +155,7 @@ pub async fn download_pdf(
         indexed_pages.sort_unstable_by_key(|(index, _)| *index);
         let pages: Vec<Vec<u8>> = indexed_pages.into_iter().map(|(_, data)| data).collect();
 
-        let combine_session_id = session_id.clone();
-        let combined = tokio::task::spawn_blocking(move || {
+        let combined = spawn_blocking_traced(move || {
             let result = pdf_translator_core::pdf::overlay::combine_pdfs(&pages);
             drop(page_snapshots);
             result
@@ -167,14 +163,14 @@ pub async fn download_pdf(
         .await
         .map_err(|join_error| {
             error!(
-                session_id = %combine_session_id,
+                session_id = %session_id,
                 "PDF combine worker failed: {join_error}"
             );
             public_internal_error(PDF_COMBINE_ERROR)
         })?
         .map_err(|combine_error| {
             error!(
-                session_id = %combine_session_id,
+                session_id = %session_id,
                 "Failed to combine translated PDF: {combine_error}"
             );
             public_internal_error(PDF_COMBINE_ERROR)

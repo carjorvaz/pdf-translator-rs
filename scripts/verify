@@ -120,16 +120,50 @@ run_nix_env() {
 # suppressed), so every multi-command stage must propagate errors explicitly.
 stage_static_checks() {
   local failed=0
-  local cfg_test_matches
-  local rc=0
-  cfg_test_matches="$(grep -rnE --include='*.rs' '#\[[[:space:]]*cfg[[:space:]]*\([[:space:]]*test[[:space:]]*\)[[:space:]]*\]' crates/*/src)" || rc=$?
-  if [[ "$rc" -eq 0 ]]; then
-    printf 'error: forbidden #[cfg(test)] found under crates/*/src/:\n%s\n' "$cfg_test_matches" >&2
-    failed=1
-  elif [[ "$rc" -ne 1 ]]; then
-    printf 'error: grep failed while checking crates/*/src/ (exit %d)\n' "$rc" >&2
-    failed=1
-  fi
+
+  check_absent() {
+    local label="$1"
+    local pattern="$2"
+    shift 2
+    local matches
+    local rc=0
+    if [[ "$1" == --include=* ]]; then
+      local inc="$1"
+      shift
+      matches="$(grep -rnE "$inc" -e "$pattern" -- "$@")" || rc=$?
+    else
+      matches="$(grep -rnE -e "$pattern" -- "$@")" || rc=$?
+    fi
+    if [[ "$rc" -eq 0 ]]; then
+      printf 'error: %s:\n%s\n' "$label" "$matches" >&2
+      failed=1
+    elif [[ "$rc" -ne 1 ]]; then
+      printf 'error: grep failed while checking %s (exit %d)\n' "$label" "$rc" >&2
+      failed=1
+    fi
+  }
+
+  check_absent "forbidden test attribute under crates/*/src/" \
+    '#\[[[:space:]]*([[:alnum:]_:]*::)?test([[:space:]]*\]|[[:space:]]*\()|#\[[[:space:]]*cfg(_attr)?[[:space:]]*\(([^)]*[^[:alnum:]_])?test[^[:alnum:]_]' \
+    --include='*.rs' crates/*/src
+  check_absent "forbidden banner comment under crates/" \
+    '//[[:space:]]*(===|---)' \
+    --include='*.rs' crates
+  check_absent "forbidden Mutex/RwLock/PoisonError under crates/*/src/" \
+    '(^|[^[:alnum:]_])(Mutex|RwLock|PoisonError)([^[:alnum:]_]|$)' \
+    --include='*.rs' crates/*/src
+  check_absent "forbidden #[allow(unsafe_code)] under crates/" \
+    'allow[[:space:]]*\([^)]*unsafe_code' \
+    --include='*.rs' crates
+  check_absent "forbidden stale MuPDF reference under crates/*/src/" \
+    'MuPDF|mupdf' \
+    --include='*.rs' crates/*/src
+  check_absent "forbidden C/FFI or pruned crate in Cargo.lock" \
+    '^name = "(mupdf|mujs|bindgen|pdfium|libwebp-sys|openssl-sys|security-framework-sys|schannel|lopdf|dotenvy|indicatif|mime_guess)"$' \
+    Cargo.lock
+  check_absent "forbidden git dependency in Cargo.lock" \
+    '^source = "git\+' \
+    Cargo.lock
 
   if [[ -e docs || -L docs ]]; then
     printf 'error: forbidden path exists: docs/\n' >&2

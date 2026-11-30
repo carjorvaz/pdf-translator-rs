@@ -2,68 +2,100 @@ mod disk;
 mod key;
 mod memory;
 
-pub use disk::{BlockDiskCache, DiskCache};
+use disk::BlockDiskLookup;
+pub(crate) use disk::clear_directory_standalone;
+pub use disk::{BlockDiskCache, DiskCache, MAX_PAGE_CACHE_ENTRY_BYTES};
 pub use key::{
-    BLOCK_CACHE_VERSION, BlockTranslationKey, ContentKey, RENDER_CACHE_VERSION, RenderedPageKey,
+    BLOCK_CACHE_VERSION, BlockTranslationKey, ContentKey, DigestKey, RENDER_CACHE_VERSION,
+    RenderedPageKey,
 };
-pub use memory::{BlockMemoryCache, MAX_BLOCK_VALUE_BYTES, MemoryCache};
+pub use memory::{
+    BlockMemoryCache, BoundedCacheActor, BoundedCacheConfig, DEFAULT_CACHE_CHANNEL_CAPACITY,
+    DEFAULT_MAX_CACHE_ENTRIES, MAX_BLOCK_VALUE_BYTES, MAX_CACHE_CHANNEL_CAPACITY, MemoryCache,
+};
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use tracing::{Instrument, info_span};
+use futures::stream::{self, StreamExt};
+use tracing::{Instrument, error, info_span, warn};
 
-use crate::config::CacheConfig;
+use crate::config::{CacheConfig, DiskCachePolicy, MemoryCachePolicy};
 use crate::error::Result;
 
 const BLOCK_CACHE_SUBDIR: &str = "blocks";
+const PDF_HEADER_MAGIC: &[u8] = b"%PDF-";
+const PDF_EOF_MARKER: &[u8] = b"%%EOF";
+const PDF_EOF_SCAN_TAIL_BYTES: usize = 1024;
+const MAX_CONCURRENT_BLOCK_CACHE_INSERTS: usize = 4;
 
-/// Combined two-layer (Layer-1 text blocks + Layer-2 rendered pages) memory
-/// and disk cache cheaply shareable across translators via `Arc`.
+#[must_use]
+pub fn is_valid_pdf_payload(bytes: &[u8]) -> bool {
+    if bytes.is_empty()
+        || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PAGE_CACHE_ENTRY_BYTES
+    {
+        return false;
+    }
+    if !bytes.starts_with(PDF_HEADER_MAGIC) {
+        return false;
+    }
+    let tail_start = bytes.len().saturating_sub(PDF_EOF_SCAN_TAIL_BYTES);
+    bytes[tail_start..]
+        .windows(PDF_EOF_MARKER.len())
+        .any(|window| window == PDF_EOF_MARKER)
+}
+
 #[derive(Clone)]
 pub struct TranslationCache {
     inner: Arc<TranslationCacheInner>,
 }
 
+struct MemoryLayers {
+    pages: MemoryCache,
+    blocks: BlockMemoryCache,
+}
+
+struct DiskLayers {
+    pages: DiskCache,
+    blocks: BlockDiskCache,
+}
+
 struct TranslationCacheInner {
-    memory: Option<MemoryCache>,
-    disk: Option<DiskCache>,
-    block_memory: Option<BlockMemoryCache>,
-    block_disk: Option<BlockDiskCache>,
+    memory: Option<MemoryLayers>,
+    disk: Option<DiskLayers>,
 }
 
 impl TranslationCache {
     pub fn new(config: &CacheConfig) -> Result<Self> {
         let mut config = config.clone();
         config.normalize();
+        Self::from_policies(config.memory_policy(), config.disk_policy())
+    }
 
-        let memory = config
-            .memory_enabled
-            .then(|| MemoryCache::new(config.memory_max_mb, config.memory_ttl_seconds));
-        let block_memory = config
-            .memory_enabled
-            .then(|| BlockMemoryCache::new(config.memory_max_mb, config.memory_ttl_seconds));
+    pub fn from_policies(memory: MemoryCachePolicy, disk: DiskCachePolicy) -> Result<Self> {
+        let memory = match memory {
+            MemoryCachePolicy::Disabled => None,
+            MemoryCachePolicy::Enabled { max_mb, ttl } => {
+                let ttl_seconds = ttl.map_or(0, |duration| duration.as_secs());
+                Some(MemoryLayers {
+                    pages: MemoryCache::new(max_mb, ttl_seconds),
+                    blocks: BlockMemoryCache::new(max_mb, ttl_seconds),
+                })
+            }
+        };
 
-        let (disk, block_disk) = if config.disk_enabled {
-            let path = config
-                .disk_path
-                .clone()
-                .unwrap_or_else(crate::util::translation_cache_path);
-            let page_disk = DiskCache::new(&path)?;
-            let block_disk = BlockDiskCache::new(path.join(BLOCK_CACHE_SUBDIR))?;
-            (Some(page_disk), Some(block_disk))
-        } else {
-            (None, None)
+        let disk = match disk {
+            DiskCachePolicy::Disabled => None,
+            DiskCachePolicy::Enabled { path } => Some(DiskLayers {
+                pages: DiskCache::new(&path)?,
+                blocks: BlockDiskCache::new(path.join(BLOCK_CACHE_SUBDIR))?,
+            }),
         };
 
         Ok(Self {
-            inner: Arc::new(TranslationCacheInner {
-                memory,
-                disk,
-                block_memory,
-                block_disk,
-            }),
+            inner: Arc::new(TranslationCacheInner { memory, disk }),
         })
     }
 
@@ -78,38 +110,66 @@ impl TranslationCache {
         async {
             let started = Instant::now();
             if let Some(memory) = &self.inner.memory
-                && let Some(value) = memory.get(key).await
+                && let Some(value) = memory.pages.get(key).await
             {
-                let span = tracing::Span::current();
-                span.record("layer", "memory");
-                span.record("bytes", value.len());
-                span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
-                return Some(value);
+                if is_valid_pdf_payload(&value) {
+                    let current = tracing::Span::current();
+                    current.record("layer", "memory");
+                    current.record("bytes", value.len());
+                    current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                    return Some(value);
+                }
+                warn!(
+                    key_prefix = &key.as_str()[..8],
+                    "Evicting corrupt PDF bytes from Layer-2 memory cache"
+                );
+                memory.pages.remove(key).await;
             }
 
-            if let Some(disk) = self.inner.disk.clone() {
-                let disk_key = key.clone();
-                let disk_result = tokio::task::spawn_blocking(move || disk.get(&disk_key))
-                    .await
-                    .ok()
-                    .flatten();
+            if let Some(disk) = &self.inner.disk {
+                match disk.pages.get_async(key).await {
+                    Ok(Some(value)) => {
+                        if !is_valid_pdf_payload(&value) {
+                            warn!(
+                                key_prefix = &key.as_str()[..8],
+                                bytes = value.len(),
+                                "Refusing corrupt or truncated PDF bytes from Layer-2 disk cache"
+                            );
+                            if let Err(error) = disk.pages.remove_async(key).await {
+                                warn!("Failed to purge corrupt disk cache entry: {error}");
+                            }
+                            let current = tracing::Span::current();
+                            current.record("layer", "corrupt");
+                            current.record("bytes", 0usize);
+                            current
+                                .record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                            return None;
+                        }
 
-                if let Some(value) = disk_result {
-                    if let Some(memory) = &self.inner.memory {
-                        memory.insert(key.clone(), value.clone()).await;
+                        if let Some(memory) = &self.inner.memory {
+                            memory.pages.insert(*key, value.clone()).await;
+                        }
+                        let current = tracing::Span::current();
+                        current.record("layer", "disk");
+                        current.record("bytes", value.len());
+                        current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                        return Some(value);
                     }
-                    let span = tracing::Span::current();
-                    span.record("layer", "disk");
-                    span.record("bytes", value.len());
-                    span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
-                    return Some(value);
+                    Ok(None) => {}
+                    Err(err) => {
+                        error!(
+                            key_prefix = &key.as_str()[..8],
+                            error = %err,
+                            "Layer-2 disk cache read failed"
+                        );
+                    }
                 }
             }
 
-            let span = tracing::Span::current();
-            span.record("layer", "miss");
-            span.record("bytes", 0usize);
-            span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+            let current = tracing::Span::current();
+            current.record("layer", "miss");
+            current.record("bytes", 0usize);
+            current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
             None
         }
         .instrument(span)
@@ -118,6 +178,15 @@ impl TranslationCache {
 
     pub async fn insert(&self, key: &RenderedPageKey, value: impl Into<Bytes>) {
         let value = value.into();
+        if !is_valid_pdf_payload(&value) {
+            warn!(
+                key_prefix = &key.as_str()[..8],
+                bytes = value.len(),
+                "Refusing to cache invalid PDF payload"
+            );
+            return;
+        }
+
         let span = info_span!(
             "cache_insert",
             key_prefix = &key.as_str()[..8],
@@ -128,19 +197,14 @@ impl TranslationCache {
             let started = Instant::now();
             let memory_fut = async {
                 if let Some(memory) = &self.inner.memory {
-                    memory.insert(key.clone(), value.clone()).await;
+                    memory.pages.insert(*key, value.clone()).await;
                 }
             };
             let disk_fut = async {
-                if let Some(disk) = self.inner.disk.clone() {
-                    let disk_key = key.clone();
-                    let disk_value = value.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(e) = disk.insert(&disk_key, &disk_value) {
-                            tracing::warn!("Failed to write to disk cache: {e}");
-                        }
-                    })
-                    .await;
+                if let Some(disk) = &self.inner.disk
+                    && let Err(error) = disk.pages.insert_async(key, value.clone()).await
+                {
+                    warn!("Failed to write to disk cache: {error}");
                 }
             };
             tokio::join!(memory_fut, disk_fut);
@@ -151,7 +215,6 @@ impl TranslationCache {
         .await;
     }
 
-    /// Look up a translated text block in the Layer-1 memory/disk cache.
     pub async fn get_block(&self, key: &BlockTranslationKey) -> Option<String> {
         let span = info_span!(
             "block_cache_get",
@@ -162,49 +225,56 @@ impl TranslationCache {
         );
         async {
             let started = Instant::now();
-            if let Some(memory) = &self.inner.block_memory
-                && let Some(value) = memory.get(key).await
+            if let Some(memory) = &self.inner.memory
+                && let Some(value) = memory.blocks.get(key).await
             {
-                let span = tracing::Span::current();
-                span.record("layer", "memory");
-                span.record("bytes", value.len());
-                span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                let current = tracing::Span::current();
+                current.record("layer", "memory");
+                current.record("bytes", value.len());
+                current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
                 return Some(value);
             }
 
-            if let Some(disk) = self.inner.block_disk.clone() {
-                let disk_key = key.clone();
-                let disk_result = tokio::task::spawn_blocking(move || disk.get(&disk_key))
-                    .await
-                    .ok()
-                    .flatten();
-
-                if let Some(value) = disk_result {
-                    if let Some(memory) = &self.inner.block_memory {
-                        memory.insert(key.clone(), &value).await;
+            if let Some(disk) = &self.inner.disk {
+                match disk.blocks.lookup_async(key).await {
+                    Ok(BlockDiskLookup::Hit(value)) => {
+                        if let Some(memory) = &self.inner.memory {
+                            memory.blocks.insert(*key, &value).await;
+                        }
+                        let current = tracing::Span::current();
+                        current.record("layer", "disk");
+                        current.record("bytes", value.len());
+                        current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                        return Some(value);
                     }
-                    let span = tracing::Span::current();
-                    span.record("layer", "disk");
-                    span.record("bytes", value.len());
-                    span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
-                    return Some(value);
+                    Ok(BlockDiskLookup::Corrupt) => {
+                        let current = tracing::Span::current();
+                        current.record("layer", "corrupt");
+                        current.record("bytes", 0usize);
+                        current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                        return None;
+                    }
+                    Ok(BlockDiskLookup::Miss) => {}
+                    Err(err) => {
+                        error!(
+                            key_prefix = &key.as_str()[..8],
+                            error = %err,
+                            "Layer-1 block disk cache read failed"
+                        );
+                    }
                 }
             }
 
-            let span = tracing::Span::current();
-            span.record("layer", "miss");
-            span.record("bytes", 0usize);
-            span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+            let current = tracing::Span::current();
+            current.record("layer", "miss");
+            current.record("bytes", 0usize);
+            current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
             None
         }
         .instrument(span)
         .await
     }
 
-    /// Store a non-empty translated text block in the Layer-1 memory/disk cache.
-    ///
-    /// Blank or oversized strings are ignored so failed or degenerate outputs
-    /// never poison the cache.
     pub async fn insert_block(&self, key: &BlockTranslationKey, value: &str) {
         if value.trim().is_empty() || value.len() > MAX_BLOCK_VALUE_BYTES {
             return;
@@ -218,20 +288,15 @@ impl TranslationCache {
         async {
             let started = Instant::now();
             let memory_fut = async {
-                if let Some(memory) = &self.inner.block_memory {
-                    memory.insert(key.clone(), value).await;
+                if let Some(memory) = &self.inner.memory {
+                    memory.blocks.insert(*key, value).await;
                 }
             };
             let disk_fut = async {
-                if let Some(disk) = self.inner.block_disk.clone() {
-                    let disk_key = key.clone();
-                    let disk_value = value.to_owned();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(e) = disk.insert(&disk_key, &disk_value) {
-                            tracing::warn!("Failed to write block to disk cache: {e}");
-                        }
-                    })
-                    .await;
+                if let Some(disk) = &self.inner.disk
+                    && let Err(error) = disk.blocks.insert_async(key, value).await
+                {
+                    warn!("Failed to write block to disk cache: {error}");
                 }
             };
             tokio::join!(memory_fut, disk_fut);
@@ -242,37 +307,89 @@ impl TranslationCache {
         .await;
     }
 
-    /// Clear both Layer-2 rendered-page and Layer-1 text-block caches across
-    /// memory and disk, offloading blocking filesystem removal to the blocking
-    /// thread pool.
-    pub async fn clear(&self) {
-        if let Some(memory) = &self.inner.memory {
-            memory.clear();
+    pub async fn insert_blocks_batch(&self, blocks: &[(BlockTranslationKey, String)]) {
+        if blocks.is_empty() {
+            return;
         }
-        if let Some(block_memory) = &self.inner.block_memory {
-            block_memory.clear();
+        let mut seen = HashSet::with_capacity(blocks.len());
+        let mut deduped: Vec<(BlockTranslationKey, &str)> = Vec::with_capacity(blocks.len());
+        for (key, text) in blocks.iter().rev() {
+            if text.trim().is_empty() || text.len() > MAX_BLOCK_VALUE_BYTES {
+                continue;
+            }
+            if seen.insert(*key) {
+                deduped.push((*key, text.as_str()));
+            }
         }
+        if deduped.is_empty() {
+            return;
+        }
+        deduped.reverse();
 
-        let page_disk_fut = async {
-            if let Some(disk) = self.inner.disk.clone() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = disk.clear() {
-                        tracing::warn!("Failed to clear disk cache: {e}");
-                    }
-                })
-                .await;
+        let span = info_span!(
+            "block_cache_insert",
+            blocks = deduped.len(),
+            duration_ms = tracing::field::Empty,
+        );
+        async {
+            let started = Instant::now();
+            let memory_fut = async {
+                if let Some(memory) = &self.inner.memory {
+                    stream::iter(&deduped)
+                        .for_each_concurrent(MAX_CONCURRENT_BLOCK_CACHE_INSERTS, |&(key, text)| {
+                            let cache = memory.blocks.clone();
+                            async move {
+                                cache.insert(key, text).await;
+                            }
+                        })
+                        .await;
+                }
+            };
+            let disk_fut = async {
+                if let Some(disk) = &self.inner.disk
+                    && let Err(error) = disk.blocks.insert_deduped_batch_async(&deduped).await
+                {
+                    warn!("Failed to write block batch to disk cache: {error}");
+                }
+            };
+            tokio::join!(memory_fut, disk_fut);
+            tracing::Span::current()
+                .record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+        }
+        .instrument(span)
+        .await;
+    }
+
+    pub async fn clear(&self) {
+        let memory_pages_fut = async {
+            if let Some(memory) = &self.inner.memory {
+                memory.pages.clear_async().await;
             }
         };
-        let block_disk_fut = async {
-            if let Some(block_disk) = self.inner.block_disk.clone() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = block_disk.clear() {
-                        tracing::warn!("Failed to clear block disk cache: {e}");
-                    }
-                })
-                .await;
+        let memory_blocks_fut = async {
+            if let Some(memory) = &self.inner.memory {
+                memory.blocks.clear_async().await;
             }
         };
-        tokio::join!(page_disk_fut, block_disk_fut);
+        let disk_pages_fut = async {
+            if let Some(disk) = &self.inner.disk
+                && let Err(error) = disk.pages.clear_async().await
+            {
+                warn!("Failed to clear disk cache: {error}");
+            }
+        };
+        let disk_blocks_fut = async {
+            if let Some(disk) = &self.inner.disk
+                && let Err(error) = disk.blocks.clear_async().await
+            {
+                warn!("Failed to clear block disk cache: {error}");
+            }
+        };
+        tokio::join!(
+            memory_pages_fut,
+            memory_blocks_fut,
+            disk_pages_fut,
+            disk_blocks_fut
+        );
     }
 }

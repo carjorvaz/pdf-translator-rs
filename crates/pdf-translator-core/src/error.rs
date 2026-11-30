@@ -23,8 +23,8 @@ pub enum Error {
     #[error("failed to save PDF: {0}")]
     PdfSave(String),
 
-    #[error("lopdf error: {0}")]
-    Lopdf(String),
+    #[error("PDF structure error: {0}")]
+    PdfStructure(String),
 
     #[error("translation API request failed: {0}")]
     TranslationRequest(String),

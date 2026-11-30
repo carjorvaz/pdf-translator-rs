@@ -1,10 +1,8 @@
-//! Durable, immutable disk-backed storage for translated PDF pages with
-//! linear staging typestates and lock-free byte/slot budgets.
-
 use std::collections::HashMap;
 use std::future::Future;
-use std::io;
-use std::io::Write as _;
+use std::io::{self, Read as _, Write as _};
+use std::marker::PhantomData;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,8 +12,12 @@ use pdf_translator_core::PageIndex;
 use tempfile::TempDir;
 use thiserror::Error;
 use tokio::sync::Notify;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, info_span, warn};
 use uuid::Uuid;
+
+use crate::helpers::spawn_blocking_traced;
+
+pub const MAX_STORED_PAGE_BYTES: usize = 64 * 1024 * 1024;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -44,7 +46,8 @@ impl AtomicBudget {
     }
 
     fn release(&self, amount: usize) {
-        self.retained.fetch_sub(amount, Ordering::AcqRel);
+        let previous = self.retained.fetch_sub(amount, Ordering::AcqRel);
+        debug_assert!(previous >= amount);
     }
 
     fn retained(&self) -> usize {
@@ -56,7 +59,6 @@ impl AtomicBudget {
     }
 }
 
-/// Lock-free atomic byte budget guarding total retained translated-page storage.
 #[derive(Debug)]
 pub struct OutputBudget(AtomicBudget);
 
@@ -81,7 +83,6 @@ impl OutputBudget {
     }
 }
 
-/// RAII reservation of translated-page bytes in an [`OutputBudget`].
 #[derive(Debug)]
 pub struct OutputReservation {
     budget: Arc<OutputBudget>,
@@ -100,7 +101,6 @@ impl Drop for OutputReservation {
     }
 }
 
-/// Lock-free atomic byte budget guarding total retained uploaded source PDFs.
 #[derive(Debug)]
 pub struct SourceBudget(AtomicBudget);
 
@@ -125,7 +125,6 @@ impl SourceBudget {
     }
 }
 
-/// RAII reservation of source PDF bytes in a [`SourceBudget`].
 #[derive(Debug)]
 pub struct SourceReservation {
     budget: Arc<SourceBudget>,
@@ -144,7 +143,6 @@ impl Drop for SourceReservation {
     }
 }
 
-/// Lock-free atomic counter bounding concurrent active sessions.
 #[derive(Debug)]
 pub struct SessionSlots(AtomicBudget);
 
@@ -168,7 +166,6 @@ impl SessionSlots {
     }
 }
 
-/// RAII slot reservation released automatically when a session actor exits.
 #[derive(Debug)]
 pub struct SessionSlotReservation {
     slots: Arc<SessionSlots>,
@@ -180,7 +177,6 @@ impl Drop for SessionSlotReservation {
     }
 }
 
-/// Lock-free tracker for offloaded background filesystem cleanup tasks.
 #[derive(Debug, Default)]
 pub struct CleanupTracker {
     pending: AtomicUsize,
@@ -197,7 +193,9 @@ impl CleanupTracker {
     }
 
     fn finish(&self) {
-        if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let previous = self.pending.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous >= 1);
+        if previous == 1 {
             self.drained.notify_waiters();
         }
     }
@@ -240,16 +238,18 @@ struct TrackedFile {
     dir: Arc<StoreDir>,
 }
 
-/// Self-cleaning proof that a staged file has been durably written and fsynced.
-///
-/// If dropped without transferring into [`WrittenStagedPage`] (for example when
-/// an unread `oneshot::Receiver` drops after the blocking write succeeded), its
-/// `Drop` impl offloads unlinking the file and releasing its [`OutputReservation`].
-pub struct StagedWrite {
+pub struct StagedPhase;
+pub struct PublishedPhase;
+
+pub struct TrackedDiskFile<Phase> {
     inner: Option<TrackedFile>,
+    _phase: PhantomData<Phase>,
 }
 
-impl StagedWrite {
+pub type StagedWrite = TrackedDiskFile<StagedPhase>;
+pub type PublishedFile = TrackedDiskFile<PublishedPhase>;
+
+impl<Phase> TrackedDiskFile<Phase> {
     pub const fn new(path: PathBuf, reservation: OutputReservation, dir: Arc<StoreDir>) -> Self {
         Self {
             inner: Some(TrackedFile {
@@ -257,11 +257,10 @@ impl StagedWrite {
                 reservation,
                 dir,
             }),
+            _phase: PhantomData,
         }
     }
 
-    /// Synchronously unlink the written file and release its budget on the
-    /// current blocking thread.
     pub fn unlink_inline(mut self) {
         if let Some(TrackedFile {
             path,
@@ -281,7 +280,7 @@ impl StagedWrite {
     }
 }
 
-impl Drop for StagedWrite {
+impl<Phase> Drop for TrackedDiskFile<Phase> {
     fn drop(&mut self) {
         if let Some(TrackedFile {
             path,
@@ -295,68 +294,6 @@ impl Drop for StagedWrite {
     }
 }
 
-/// Self-cleaning proof that a staged file has been durably renamed to its
-/// immutable published path and its directory fsynced.
-///
-/// If dropped without transferring into [`StoredPage`] (for example when an
-/// unread `oneshot::Receiver` drops after the blocking publish succeeded), its
-/// `Drop` impl offloads unlinking the published file and releasing its
-/// [`OutputReservation`].
-pub struct PublishedFile {
-    inner: Option<TrackedFile>,
-}
-
-impl PublishedFile {
-    pub const fn new(path: PathBuf, reservation: OutputReservation, dir: Arc<StoreDir>) -> Self {
-        Self {
-            inner: Some(TrackedFile {
-                path,
-                reservation,
-                dir,
-            }),
-        }
-    }
-
-    /// Synchronously unlink the published file and release its budget on the
-    /// current blocking thread.
-    pub fn unlink_inline(mut self) {
-        if let Some(TrackedFile {
-            path,
-            reservation,
-            dir,
-        }) = self.inner.take()
-        {
-            unlink_with_budget(&path, reservation);
-            drop(dir);
-        }
-    }
-
-    fn into_parts(mut self) -> Option<(PathBuf, OutputReservation, Arc<StoreDir>)> {
-        self.inner
-            .take()
-            .map(|inner| (inner.path, inner.reservation, inner.dir))
-    }
-}
-
-impl Drop for PublishedFile {
-    fn drop(&mut self) {
-        if let Some(TrackedFile {
-            path,
-            reservation,
-            dir,
-        }) = self.inner.take()
-        {
-            let fs = Arc::clone(&dir.fs);
-            fs.spawn_unlink(path, reservation, dir);
-        }
-    }
-}
-
-/// Filesystem abstraction for [`PageStore`].
-///
-/// Every blocking syscall runs on Tokio's blocking pool in [`RealPageFs`];
-/// DST harnesses can inject deterministic filesystem failures through a custom
-/// implementation.
 pub trait PageFs: Send + Sync + 'static {
     fn create_temp_dir(&self) -> BoxFuture<'_, io::Result<TempDir>>;
     fn write_staged_file(
@@ -380,8 +317,6 @@ pub trait PageFs: Send + Sync + 'static {
     fn drain_cleanups(&self) -> BoxFuture<'_, ()>;
 }
 
-/// Production [`PageFs`] offloading every blocking filesystem operation onto
-/// `tokio::task::spawn_blocking`.
 #[derive(Debug, Default)]
 pub struct RealPageFs {
     cleanups: Arc<CleanupTracker>,
@@ -410,10 +345,39 @@ fn unlink_with_budget(path: &Path, reservation: OutputReservation) {
     }
 }
 
+fn read_bounded_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored page path is not a regular file",
+        ));
+    }
+    if metadata.len() > max_u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored page exceeds maximum byte limit",
+        ));
+    }
+    let initial_cap = usize::try_from(metadata.len()).unwrap_or(0).min(max_bytes);
+    let mut data = Vec::with_capacity(initial_cap);
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored page exceeded maximum byte limit while reading",
+        ));
+    }
+    Ok(data)
+}
+
 impl PageFs for RealPageFs {
     fn create_temp_dir(&self) -> BoxFuture<'_, io::Result<TempDir>> {
         Box::pin(async move {
-            tokio::task::spawn_blocking(TempDir::new)
+            spawn_blocking_traced(TempDir::new)
                 .await
                 .map_err(|error| io::Error::other(format!("temp dir task failed: {error}")))?
         })
@@ -433,7 +397,7 @@ impl PageFs for RealPageFs {
             // on the same thread instead of racing a concurrent spawn_unlink.
             let (tx, rx) = tokio::sync::oneshot::channel::<io::Result<StagedWrite>>();
             let cleanup_guard = CleanupGuard::begin(cleanups);
-            let _join = tokio::task::spawn_blocking(move || {
+            let join = spawn_blocking_traced(move || {
                 let _cleanup_guard = cleanup_guard;
 
                 if tx.is_closed() {
@@ -450,7 +414,7 @@ impl PageFs for RealPageFs {
                         .open(&path)?;
                     created = true;
                     file.write_all(&data)?;
-                    file.sync_all()?;
+                    file.flush()?;
                     Ok(())
                 })();
 
@@ -473,8 +437,11 @@ impl PageFs for RealPageFs {
                 }
             });
 
-            rx.await
-                .map_err(|_| io::Error::other("stage write task terminated unexpectedly"))?
+            let result = rx
+                .await
+                .map_err(|_| io::Error::other("stage write task terminated unexpectedly"))?;
+            let _ = join.await;
+            result
         })
     }
 
@@ -492,7 +459,7 @@ impl PageFs for RealPageFs {
             // up the exact owned path sequentially without racing rename().
             let (tx, rx) = tokio::sync::oneshot::channel::<io::Result<PublishedFile>>();
             let cleanup_guard = CleanupGuard::begin(cleanups);
-            let _join = tokio::task::spawn_blocking(move || {
+            let join = spawn_blocking_traced(move || {
                 let _cleanup_guard = cleanup_guard;
 
                 if tx.is_closed() {
@@ -502,7 +469,6 @@ impl PageFs for RealPageFs {
                 }
 
                 let expected_bytes = reservation.bytes();
-                let dir_path = dir.path().to_path_buf();
                 let mut renamed = false;
                 let publish_result = (|| -> io::Result<()> {
                     let byte_len = usize::try_from(std::fs::metadata(&staged_path)?.len())
@@ -526,14 +492,6 @@ impl PageFs for RealPageFs {
                     }
                     std::fs::rename(&staged_path, &published_path)?;
                     renamed = true;
-                    #[cfg(unix)]
-                    {
-                        std::fs::File::open(&dir_path)?.sync_all()?;
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = &dir_path;
-                    }
                     Ok(())
                 })();
 
@@ -556,22 +514,35 @@ impl PageFs for RealPageFs {
                 }
             });
 
-            rx.await
-                .map_err(|_| io::Error::other("publish task terminated unexpectedly"))?
+            let result = rx
+                .await
+                .map_err(|_| io::Error::other("publish task terminated unexpectedly"))?;
+            let _ = join.await;
+            result
         })
     }
 
     fn read_file(&self, path: PathBuf) -> BoxFuture<'_, io::Result<Vec<u8>>> {
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || std::fs::read(&path))
-                .await
-                .map_err(|error| io::Error::other(format!("read task failed: {error}")))?
+            let span = info_span!("page_store_read", bytes = tracing::field::Empty);
+            async move {
+                let data =
+                    spawn_blocking_traced(move || read_bounded_file(&path, MAX_STORED_PAGE_BYTES))
+                        .await
+                        .map_err(|error| {
+                            io::Error::other(format!("read task failed: {error}"))
+                        })??;
+                tracing::Span::current().record("bytes", data.len());
+                Ok(data)
+            }
+            .instrument(span)
+            .await
         })
     }
 
     fn remove_file(&self, path: PathBuf) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
+            spawn_blocking_traced(move || match std::fs::remove_file(&path) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error),
@@ -615,12 +586,9 @@ impl PageFs for RealPageFs {
     }
 }
 
-/// Unique identity binding staging artifacts to their owning [`PageStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct StoreId(Uuid);
 
-/// Shared handle keeping a session's backing temporary directory alive until
-/// every staged and published snapshot referencing it has dropped.
 pub struct StoreDir {
     path: PathBuf,
     temp_dir: Option<TempDir>,
@@ -650,7 +618,6 @@ impl Drop for StoreDir {
     }
 }
 
-/// Errors returned while staging a translated page to disk.
 #[derive(Debug, Error)]
 pub enum StageError {
     #[error("translated output storage limit exceeded")]
@@ -664,10 +631,6 @@ struct StagedFile {
     reservation: OutputReservation,
 }
 
-/// Typestate 1: an unwritten, unreserved staging slot inside a [`PageStore`].
-///
-/// The only way to advance is [`StagingSlot::stage`], which atomically pairs
-/// an [`OutputReservation`] with the exact byte payload written and fsynced.
 pub struct StagingSlot {
     store_id: StoreId,
     dir: Arc<StoreDir>,
@@ -681,38 +644,40 @@ impl StagingSlot {
         self.page
     }
 
-    /// Reserve output budget for `data`, write and fsync the staging file, and
-    /// return a [`WrittenStagedPage`] ready for commit.
     pub async fn stage(
         self,
         budget: &Arc<OutputBudget>,
         data: Vec<u8>,
     ) -> Result<WrittenStagedPage, StageError> {
-        let reservation = budget.reserve(data.len()).ok_or(StageError::StorageLimit)?;
-        let staged_write = self
-            .fs
-            .write_staged_file(self.path, data, reservation, Arc::clone(&self.dir))
-            .await?;
-        let Some((path, reservation, dir)) = staged_write.into_parts() else {
-            return Err(StageError::Io(io::Error::other(
-                "staged write token already consumed",
-            )));
-        };
-        Ok(WrittenStagedPage {
-            store_id: self.store_id,
-            dir,
-            page: self.page,
-            fs: self.fs,
-            inner: Some(StagedFile { path, reservation }),
-        })
+        let bytes = data.len();
+        let span = info_span!("page_store_stage", page = self.page.as_usize(), bytes);
+        async move {
+            if bytes > MAX_STORED_PAGE_BYTES {
+                return Err(StageError::StorageLimit);
+            }
+            let reservation = budget.reserve(bytes).ok_or(StageError::StorageLimit)?;
+            let staged_write = self
+                .fs
+                .write_staged_file(self.path, data, reservation, Arc::clone(&self.dir))
+                .await?;
+            let Some((path, reservation, dir)) = staged_write.into_parts() else {
+                return Err(StageError::Io(io::Error::other(
+                    "staged write token already consumed",
+                )));
+            };
+            Ok(WrittenStagedPage {
+                store_id: self.store_id,
+                dir,
+                page: self.page,
+                fs: self.fs,
+                inner: Some(StagedFile { path, reservation }),
+            })
+        }
+        .instrument(span)
+        .await
     }
 }
 
-/// Typestate 2: a durably written, fsynced staging file backed by an exact
-/// [`OutputReservation`].
-///
-/// Dropping without committing automatically unlinks the temp file and returns
-/// its reserved bytes to the [`OutputBudget`].
 pub struct WrittenStagedPage {
     store_id: StoreId,
     dir: Arc<StoreDir>,
@@ -726,7 +691,6 @@ impl WrittenStagedPage {
         self.page
     }
 
-    /// Explicitly remove the staged file off-runtime and release its budget.
     pub async fn discard(mut self) {
         if let Some(StagedFile { path, reservation }) = self.inner.take()
             && let Err(error) = self.fs.remove_file(path).await
@@ -746,13 +710,11 @@ impl Drop for WrittenStagedPage {
     }
 }
 
-/// Typestate 3: an allocated monotonic page version ready to execute its
-/// blocking rename + directory fsync off the actor loop.
 pub struct PendingCommit {
     store_id: StoreId,
     dir: Arc<StoreDir>,
     page: PageIndex,
-    version: u64,
+    version: NonZeroU64,
     published_path: PathBuf,
     fs: Arc<dyn PageFs>,
     inner: Option<StagedFile>,
@@ -763,55 +725,63 @@ impl PendingCommit {
         self.page
     }
 
-    pub const fn version(&self) -> u64 {
+    pub const fn version(&self) -> NonZeroU64 {
         self.version
     }
 
-    /// Execute the atomic rename and directory fsync off the async runtime.
     pub async fn execute(mut self) -> io::Result<PublishedPage> {
-        let Some(StagedFile {
-            path: staged_path,
-            reservation,
-        }) = self.inner.take()
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "pending commit already consumed",
-            ));
-        };
-
-        let published = self
-            .fs
-            .publish_staged_file(
-                staged_path,
-                self.published_path.clone(),
-                reservation,
-                Arc::clone(&self.dir),
-            )
-            .await?;
-        let Some((published_path, reservation, dir)) = published.into_parts() else {
-            return Err(io::Error::other("published file token already consumed"));
-        };
-        debug!(
-            "Durably published page {} v{}",
-            self.page.as_usize(),
-            self.version
+        let span = info_span!(
+            "page_store_publish",
+            page = self.page.as_usize(),
+            version = self.version.get()
         );
-        Ok(PublishedPage {
-            store_id: self.store_id,
-            stored: Arc::new(StoredPage {
-                page: self.page,
-                version: self.version,
-                path: published_path.clone(),
-                bytes: reservation.bytes(),
-                inner: Some(StoredInner {
-                    path: published_path,
+        async move {
+            let Some(StagedFile {
+                path: staged_path,
+                reservation,
+            }) = self.inner.take()
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "pending commit already consumed",
+                ));
+            };
+
+            let published = self
+                .fs
+                .publish_staged_file(
+                    staged_path,
+                    self.published_path.clone(),
                     reservation,
-                    dir,
-                    fs: Arc::clone(&self.fs),
+                    Arc::clone(&self.dir),
+                )
+                .await?;
+            let Some((published_path, reservation, dir)) = published.into_parts() else {
+                return Err(io::Error::other("published file token already consumed"));
+            };
+            debug!(
+                "Published page {} v{}",
+                self.page.as_usize(),
+                self.version.get()
+            );
+            Ok(PublishedPage {
+                store_id: self.store_id,
+                stored: Arc::new(StoredPage {
+                    page: self.page,
+                    version: self.version,
+                    path: published_path.clone(),
+                    bytes: reservation.bytes(),
+                    inner: Some(StoredInner {
+                        path: published_path,
+                        reservation,
+                        dir,
+                        fs: Arc::clone(&self.fs),
+                    }),
                 }),
-            }),
-        })
+            })
+        }
+        .instrument(span)
+        .await
     }
 }
 
@@ -824,8 +794,6 @@ impl Drop for PendingCommit {
     }
 }
 
-/// Durably published immutable page ready to be installed in its owning
-/// [`PageStore`].
 pub struct PublishedPage {
     store_id: StoreId,
     stored: Arc<StoredPage>,
@@ -836,7 +804,7 @@ impl PublishedPage {
         self.stored.page
     }
 
-    pub fn version(&self) -> u64 {
+    pub fn version(&self) -> NonZeroU64 {
         self.stored.version
     }
 
@@ -852,13 +820,9 @@ struct StoredInner {
     fs: Arc<dyn PageFs>,
 }
 
-/// Immutable handle to a published translated page file on disk.
-///
-/// Cloning `Arc<StoredPage>` keeps the file and temporary directory alive for
-/// concurrent image renders and PDF downloads even after settings invalidation.
 pub struct StoredPage {
     page: PageIndex,
-    version: u64,
+    version: NonZeroU64,
     path: PathBuf,
     bytes: usize,
     inner: Option<StoredInner>,
@@ -873,7 +837,7 @@ impl StoredPage {
         self.page
     }
 
-    pub const fn version(&self) -> u64 {
+    pub const fn version(&self) -> NonZeroU64 {
         self.version
     }
 
@@ -896,7 +860,6 @@ impl Drop for StoredPage {
     }
 }
 
-/// Per-session store managing versioned, immutable translated page files.
 pub struct PageStore {
     id: StoreId,
     dir: Arc<StoreDir>,
@@ -937,7 +900,7 @@ impl PageStore {
         pages
     }
 
-    pub fn version(&self, page: PageIndex) -> Option<u64> {
+    pub fn version(&self, page: PageIndex) -> Option<NonZeroU64> {
         self.pages.get(&page).map(|page| page.version())
     }
 
@@ -949,7 +912,6 @@ impl PageStore {
         self.pages.is_empty()
     }
 
-    /// Allocate a linear [`StagingSlot`] inside this store's directory.
     pub fn allocate_slot(&self, page: PageIndex) -> StagingSlot {
         StagingSlot {
             store_id: self.id,
@@ -963,8 +925,6 @@ impl PageStore {
         }
     }
 
-    /// Allocate the next monotonic version and construct a [`PendingCommit`]
-    /// whose blocking rename/fsync runs off the actor loop.
     pub fn prepare_commit(&mut self, mut staged: WrittenStagedPage) -> io::Result<PendingCommit> {
         if staged.store_id != self.id {
             return Err(io::Error::new(
@@ -973,13 +933,15 @@ impl PageStore {
             ));
         }
         let page = staged.page;
-        let version = self
+        let next_raw = self
             .last_versions
             .get(&page)
             .copied()
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| io::Error::other("page version counter overflow"))?;
+        let version = NonZeroU64::new(next_raw)
+            .ok_or_else(|| io::Error::other("page version must be non-zero"))?;
         let Some(inner) = staged.inner.take() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -987,7 +949,7 @@ impl PageStore {
             ));
         };
         let published_path = self.versioned_path(page, version);
-        self.last_versions.insert(page, version);
+        self.last_versions.insert(page, version.get());
         Ok(PendingCommit {
             store_id: self.id,
             dir: Arc::clone(&self.dir),
@@ -999,7 +961,6 @@ impl PageStore {
         })
     }
 
-    /// Install a [`PublishedPage`] as the store's active snapshot for its page.
     pub fn install_published(&mut self, published: PublishedPage) -> io::Result<Arc<StoredPage>> {
         if published.store_id != self.id {
             return Err(io::Error::new(
@@ -1013,22 +974,19 @@ impl PageStore {
         Ok(stored)
     }
 
-    /// Atomically publish and install a [`WrittenStagedPage`] in a single step.
     pub async fn commit(&mut self, staged: WrittenStagedPage) -> io::Result<Arc<StoredPage>> {
         let pending = self.prepare_commit(staged)?;
         let published = pending.execute().await?;
         self.install_published(published)
     }
 
-    /// Clear all active page pointers. Any concurrent reader snapshots keep
-    /// their files alive until dropped; unreferenced files unlink off-runtime.
     pub fn clear(&mut self) {
         self.pages.clear();
     }
 
-    fn versioned_path(&self, page: PageIndex, version: u64) -> PathBuf {
+    fn versioned_path(&self, page: PageIndex, version: NonZeroU64) -> PathBuf {
         self.dir
             .path()
-            .join(format!("page_{}_v{version}.pdf", page.as_usize()))
+            .join(format!("page_{}_v{}.pdf", page.as_usize(), version.get()))
     }
 }

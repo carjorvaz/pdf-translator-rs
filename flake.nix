@@ -1,5 +1,5 @@
 {
-  description = "PDF Translator - Rust port with llama.cpp/DeepSeek API support";
+  description = "PDF Translator - Pure-Rust PDF translation CLI and web service";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -13,12 +13,6 @@
 
   outputs = { self, nixpkgs, rust-overlay, crane, flake-utils, ... }:
     let
-      # Qwen3 models - good multilingual support (100+ languages)
-      # - Default (4B): ~2.5GB, good balance of quality and resources
-      # - Small (1.7B): ~1.1GB, for systems with limited RAM
-      # - Quality (8B): ~5.1GB, higher quality if you have the RAM
-
-      # Helper function to create packages for a given system
       mkPackages = system:
         let
           overlays = [ (import rust-overlay) ];
@@ -26,8 +20,6 @@
             inherit system overlays;
           };
 
-          # Editor components (rust-src, rust-analyzer) belong to the dev
-          # shell only; builds and CI checks use the lean toolchain.
           buildToolchain = pkgs.rust-bin.stable.latest.default;
           rustToolchain = buildToolchain.override {
             extensions = [ "rust-src" "rust-analyzer" ];
@@ -69,7 +61,19 @@
                 && craneLib.filterCargoSources path type);
           };
 
-          # Common arguments for crane builds
+          staticCheckSrc = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type:
+              let
+                rel = pkgs.lib.removePrefix "${srcRoot}/" (toString path);
+              in
+              builtins.elem rel [ "Cargo.toml" "Cargo.lock" "docs" ".skills" ]
+              || pkgs.lib.hasPrefix "docs/" rel
+              || pkgs.lib.hasPrefix ".skills/" rel
+              || ((rel == "crates" || pkgs.lib.hasPrefix "crates/" rel)
+                && craneLib.filterCargoSources path type);
+          };
+
           commonArgs = {
             pname = "pdf-translator";
             src = pkgs.lib.cleanSourceWith {
@@ -78,19 +82,14 @@
             };
 
             nativeBuildInputs = with pkgs; [
-              pkg-config
               makeWrapper
-            ];
-
-            buildInputs = with pkgs; [
-              openssl
             ];
           };
 
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
         in
         {
-          inherit pkgs craneLib commonArgs fmtSrc cargoArtifacts rustToolchain;
+          inherit pkgs craneLib commonArgs fmtSrc staticCheckSrc cargoArtifacts rustToolchain;
 
           pdf-translator-core = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
@@ -124,10 +123,9 @@
     in
     flake-utils.lib.eachDefaultSystem (system:
       let
-        inherit (mkPackages system) pkgs craneLib commonArgs fmtSrc cargoArtifacts rustToolchain
-          pdf-translator-core pdf-translator-cli pdf-translator-web;
+        inherit (mkPackages system) pkgs craneLib commonArgs fmtSrc staticCheckSrc cargoArtifacts
+          rustToolchain pdf-translator-core pdf-translator-cli pdf-translator-web;
 
-        # Helper script to serve a model (auto-downloads from HuggingFace)
         serve-model = pkgs.writeShellScriptBin "serve-model" ''
           SIZE="''${1:-default}"
           PORT="''${2:-8080}"
@@ -156,7 +154,6 @@
             --n-gpu-layers 0
         '';
 
-        # Exercise any configured OpenAI-compatible provider without exposing credentials.
         test-llm = pkgs.writeShellScriptBin "test-llm" ''
           set -euo pipefail
 
@@ -190,7 +187,6 @@
           default = pdf-translator-cli;
         };
 
-        # Apps for `nix run`
         apps = {
           cli = flake-utils.lib.mkApp {
             drv = pdf-translator-cli;
@@ -210,22 +206,11 @@
 
         devShells.default = craneLib.devShell {
           packages = with pkgs; [
-            # Rust tools
             rustToolchain
             cargo-watch
             cargo-edit
-
-            # Build dependencies
-            pkg-config
-            openssl
-
-            # llama.cpp for local LLM inference
             llama-cpp
-
-            # Poppler differential PDF oracle tools
             poppler-utils
-
-            # Utilities
             jq
             curl
           ];
@@ -265,27 +250,90 @@
         checks = {
           inherit pdf-translator-core pdf-translator-cli pdf-translator-web;
 
-          # Clippy with all workspace lints (configured in Cargo.toml)
+          static-checks = pkgs.runCommand "pdf-translator-static-checks" {
+            nativeBuildInputs = [ pkgs.gnugrep ];
+          } ''
+            set -euo pipefail
+            src="${staticCheckSrc}"
+            failed=0
+
+            check_absent() {
+              local label="$1"
+              local pattern="$2"
+              shift 2
+              local matches
+              local rc=0
+              if [[ "$1" == --include=* ]]; then
+                local inc="$1"
+                shift
+                matches="$(grep -rnE "$inc" -e "$pattern" -- "$@")" || rc=$?
+              else
+                matches="$(grep -rnE -e "$pattern" -- "$@")" || rc=$?
+              fi
+              if [[ "$rc" -eq 0 ]]; then
+                printf 'error: %s:\n%s\n' "$label" "$matches" >&2
+                failed=1
+              elif [[ "$rc" -ne 1 ]]; then
+                printf 'error: grep failed while checking %s (exit %d)\n' "$label" "$rc" >&2
+                failed=1
+              fi
+            }
+
+            check_absent "forbidden test attribute under crates/*/src/" \
+              '#\[[[:space:]]*([[:alnum:]_:]*::)?test([[:space:]]*\]|[[:space:]]*\()|#\[[[:space:]]*cfg(_attr)?[[:space:]]*\(([^)]*[^[:alnum:]_])?test[^[:alnum:]_]' \
+              --include='*.rs' "$src"/crates/*/src
+            check_absent "forbidden banner comment under crates/" \
+              '//[[:space:]]*(===|---)' \
+              --include='*.rs' "$src"/crates
+            check_absent "forbidden Mutex/RwLock/PoisonError under crates/*/src/" \
+              '(^|[^[:alnum:]_])(Mutex|RwLock|PoisonError)([^[:alnum:]_]|$)' \
+              --include='*.rs' "$src"/crates/*/src
+            check_absent "forbidden #[allow(unsafe_code)] under crates/" \
+              'allow[[:space:]]*\([^)]*unsafe_code' \
+              --include='*.rs' "$src"/crates
+            check_absent "forbidden stale MuPDF reference under crates/*/src/" \
+              'MuPDF|mupdf' \
+              --include='*.rs' "$src"/crates/*/src
+            check_absent "forbidden C/FFI or pruned crate in Cargo.lock" \
+              '^name = "(mupdf|mujs|bindgen|pdfium|libwebp-sys|openssl-sys|security-framework-sys|schannel|lopdf|dotenvy|indicatif|mime_guess)"$' \
+              "$src"/Cargo.lock
+            check_absent "forbidden git dependency in Cargo.lock" \
+              '^source = "git\+' \
+              "$src"/Cargo.lock
+
+            if [[ -e "$src/docs" || -L "$src/docs" ]]; then
+              printf 'error: forbidden path exists: docs/\n' >&2
+              failed=1
+            fi
+            if [[ -e "$src/.skills" || -L "$src/.skills" ]]; then
+              printf 'error: forbidden path exists: .skills/\n' >&2
+              failed=1
+            fi
+
+            if [[ "$failed" -ne 0 ]]; then
+              exit 1
+            fi
+            touch "$out"
+          '';
+
           clippy = craneLib.cargoClippy (commonArgs // {
             inherit cargoArtifacts;
             cargoClippyExtraArgs = "--all-targets --all-features -- --deny warnings";
           });
 
-          # Rustfmt check
           fmt = craneLib.cargoFmt {
             pname = "pdf-translator-fmt";
             src = fmtSrc;
           };
 
-          # Documentation check
           doc = craneLib.cargoDoc (commonArgs // {
             inherit cargoArtifacts;
             RUSTDOCFLAGS = "-D warnings";
           });
 
-          # Run tests
           test = craneLib.cargoTest (commonArgs // {
             inherit cargoArtifacts;
+            nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ]) ++ [ pkgs.poppler-utils ];
           });
         } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
           nixos-service = pkgs.testers.nixosTest {
@@ -314,7 +362,6 @@
         };
       }
     ) // {
-      # NixOS module for running pdf-translator-web as a service
       nixosModules.pdf-translator = { config, lib, pkgs, ... }:
         let
           cfg = config.services.pdf-translator;
@@ -341,7 +388,6 @@
               default = 3000;
               description = "Port to bind the web server to.";
             };
-
 
             apiBase = lib.mkOption {
               type = lib.types.str;
@@ -405,7 +451,6 @@
               }
             ];
 
-
             systemd.services.pdf-translator =
               let
                 baseArgs = [
@@ -418,7 +463,6 @@
                 ++ lib.optionals cfg.clearCacheOnStart [ "--clear-cache" ]
                 ++ cfg.extraArgs;
 
-                # Wrapper script to handle API key from credentials
                 startScript = pkgs.writeShellScript "pdf-translator-start" ''
                   ${lib.optionalString (cfg.apiKeyFile != null) ''
                     export OPENAI_API_KEY="$(cat "$CREDENTIALS_DIRECTORY/api-key")"
@@ -431,8 +475,7 @@
                 wantedBy = [ "multi-user.target" ];
                 after = [ "network.target" ];
 
-                # Tell the application where systemd's CacheDirectory is located
-                # The Rust code uses $XDG_CACHE_HOME/pdf-translator for its cache
+                # Map Rust's XDG cache path to systemd's CacheDirectory (/var/cache/pdf-translator).
                 environment.XDG_CACHE_HOME = "/var/cache";
 
                 serviceConfig = {
@@ -444,7 +487,6 @@
                   Restart = "on-failure";
                   RestartSec = "5s";
 
-                  # Security hardening
                   NoNewPrivileges = true;
                   ProtectSystem = "strict";
                   ProtectHome = true;

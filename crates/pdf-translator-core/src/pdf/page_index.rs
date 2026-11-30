@@ -2,8 +2,6 @@ use std::fmt;
 
 use crate::error::Error;
 
-/// Validated 0-based page index guaranteed to fit in `0..i32::MAX` so signed
-/// `i32` indexing and `lopdf`'s 1-based `u32` page numbers cannot overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PageIndex(i32);
 
@@ -22,12 +20,6 @@ impl PageIndex {
     #[allow(clippy::cast_sign_loss)] // Every constructor enforces non-negative values.
     pub const fn as_usize(self) -> usize {
         self.0 as usize
-    }
-
-    #[must_use]
-    pub const fn as_lopdf_page_number(self) -> u32 {
-        // Every constructor rejects i32::MAX, so `self.0 + 1` cannot overflow.
-        (self.0 + 1).cast_unsigned()
     }
 
     pub fn try_from_page_num(page_num: usize, total_pages: usize) -> Result<Self, Error> {

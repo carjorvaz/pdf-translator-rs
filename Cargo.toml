@@ -18,61 +18,40 @@ keywords = ["pdf", "translation", "document"]
 categories = ["text-processing", "command-line-utilities"]
 
 [workspace.dependencies]
-# Core dependencies
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 anyhow = "1.0.103"
 
-# PDF processing
 hayro = "0.9"
 hayro-interpret = "0.9"
 hayro-syntax = "0.9"
-lopdf = { git = "https://github.com/J-F-Liu/lopdf", rev = "8c454dd93d9c37e608c552a2b304d1d31d1cb2e1" }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-webp = "0.3"
 
-# HTTP & Web
-reqwest = { version = "0.12", features = ["json"] }
-axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "charset", "rustls-tls"] }
+axum = { version = "0.8", features = ["multipart"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["fs", "cors", "trace", "compression-gzip", "set-header"] }
+tower-http = { version = "0.6", features = ["trace", "compression-gzip", "set-header"] }
 
-# Templates
 askama = "0.15"
 askama_web = { version = "0.15", features = ["axum-0.8"] }
 
-# Caching
-moka = { version = "0.12", features = ["future"] }
-
-# CLI
 clap = { version = "4", features = ["derive", "env"] }
-
-# Config
 toml = "0.8"
 
-# Logging & tracing
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Async utilities
-async-trait = "0.1"
 futures = "0.3"
 
-# Environment
-dotenvy = "0.15"
-
-# Misc
 bytes = "1"
 libc = "0.2"
 sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
-mime_guess = "2"
-urlencoding = "2"
 
-# Font handling
 skrifa = "0.44"
 unicode-segmentation = "1.13"
 harfrust = "0.12"
@@ -80,39 +59,21 @@ unicode-bidi = "0.3"
 unicode-linebreak = "0.1"
 unicode-script = "0.5"
 
-# Strict lints for the entire workspace
 [workspace.lints.rust]
 unsafe_code = "deny"
-# Allow missing docs - this is a private project
 missing_docs = "allow"
 rust_2024_compatibility = { level = "warn", priority = -1 }
 
 [workspace.lints.clippy]
-# Correctness
 correctness = { level = "deny", priority = -1 }
-
-# Suspicious code
 suspicious = { level = "warn", priority = -1 }
-
-# Style
 style = { level = "warn", priority = -1 }
-
-# Complexity
 complexity = { level = "warn", priority = -1 }
-
-# Performance
 perf = { level = "warn", priority = -1 }
-
-# Pedantic (very strict)
 pedantic = { level = "warn", priority = -1 }
-
-# Nursery (experimental but useful)
 nursery = { level = "warn", priority = -1 }
-
-# Cargo lints
 cargo = { level = "warn", priority = -1 }
 
-# Restrictions (opt-in strict lints)
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
@@ -122,13 +83,10 @@ dbg_macro = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
 
-# Allow some pedantic lints that are too noisy
 module_name_repetitions = "allow"
 too_many_lines = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 doc_markdown = "allow"
-
-# Allow multiple crate versions (transitive deps we can't control)
 multiple_crate_versions = "allow"

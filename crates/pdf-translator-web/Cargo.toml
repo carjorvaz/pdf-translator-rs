@@ -15,32 +15,24 @@ path = "src/main.rs"
 
 [dependencies]
 pdf-translator-core = { path = "../pdf-translator-core" }
-
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net", "signal"] }
 axum = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
 askama = { workspace = true }
 askama_web = { workspace = true }
 serde = { workspace = true }
-dotenvy = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 tempfile = { workspace = true }
-reqwest = { workspace = true }
-moka = { workspace = true }
-axum-extra = { version = "0.10", features = ["multipart"] }
-async-stream = "0.3"
 futures = { workspace = true }
 clap = { workspace = true }
 
 [dev-dependencies]
-async-trait = { workspace = true }
-lopdf = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 
 [lints]
 workspace = true

@@ -1,7 +1,6 @@
-//! Viewer routes: page HTML fragments, view-mode toggles, and DPR-aware image rendering.
-
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Instant;
 
 use askama::Template;
 use axum::{
@@ -11,26 +10,32 @@ use axum::{
     response::Response,
 };
 use pdf_translator_core::{
-    PageIndex, render_page, render_page_webp, render_single_page_png, render_single_page_webp,
+    PageIndex, render_page, render_page_webp, render_single_page_png_owned,
+    render_single_page_webp_owned,
 };
-use tracing::Instrument;
+use tracing::{Instrument, error};
 
-use super::{PageImageQuery, PageViewQuery, prefetch_links};
-use crate::helpers::{OneBasedPage, OptionExt, ResultExt, RouteResult, ZeroBasedPage};
+use super::{PageImageQuery, PageVariant, PageViewQuery, prefetch_links};
+use crate::helpers::{
+    OneBasedPage, OptionExt, RenderScale, ResultExt, RouteResult, SessionId, ZeroBasedPage,
+    spawn_blocking_traced,
+};
+use crate::render_cache::RenderCacheError;
 use crate::state::{AppState, ImageFormatTag, RenderCacheKey, ViewMode};
-use crate::templates::{ViewModeTemplate, ViewerFragmentTemplate};
+use crate::templates::{DownloadStatus, PageStatus, ViewModeTemplate, ViewerFragmentTemplate};
 
 const IMAGE_VARY: &str = "Accept, DPR, Sec-CH-DPR";
+const PUBLIC_RENDER_ERROR: &str = "Failed to render page image";
 
 async fn render_viewer_fragment(
     state: &Arc<AppState>,
-    session_id: String,
+    session_id: SessionId,
     url_page: OneBasedPage,
     mode: Option<&str>,
     push_url_page: Option<OneBasedPage>,
 ) -> RouteResult<Response> {
     let session = state
-        .get_session(&session_id)
+        .get_session(session_id)
         .or_not_found("Session not found")?;
     let page = url_page.into_page_index(session.document())?;
 
@@ -38,14 +43,20 @@ async fn render_viewer_fragment(
         .view_snapshot(page)
         .await
         .or_not_found("Session not found")?;
+    let page_count = NonZeroUsize::new(snapshot.page_count).ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Document contains no pages".to_string(),
+        )
+    })?;
     let view_mode = ViewMode::from_query(mode, snapshot.settings.view_mode)?;
 
     let template = ViewerFragmentTemplate::new(
-        session_id.clone(),
+        session_id,
         page,
-        snapshot.page_count,
-        snapshot.page_version.is_some(),
-        snapshot.has_any_translations,
+        page_count,
+        PageStatus::from_version(snapshot.page_version),
+        DownloadStatus::from_has_translations(snapshot.has_any_translations),
         view_mode,
         snapshot.settings.auto_translate,
     );
@@ -66,7 +77,7 @@ async fn render_viewer_fragment(
         );
     }
 
-    if let Some(links) = prefetch_links(&session_id, page, snapshot.page_count) {
+    if let Some(links) = prefetch_links(session_id, page, snapshot.page_count) {
         builder = builder.header(header::LINK, links);
     }
 
@@ -136,51 +147,47 @@ fn translated_changed() -> RouteResult<Response> {
 }
 
 fn render_single_page_pdf_bytes(
-    pdf_bytes: &[u8],
+    pdf_bytes: Vec<u8>,
     format: ImageFormatTag,
-    scale: f32,
-) -> Result<Vec<u8>, String> {
+    scale: RenderScale,
+) -> pdf_translator_core::Result<Vec<u8>> {
     match format {
-        ImageFormatTag::Webp => render_single_page_webp(pdf_bytes, scale),
-        ImageFormatTag::Png => render_single_page_png(pdf_bytes, scale),
+        ImageFormatTag::Webp => render_single_page_webp_owned(pdf_bytes, scale.as_f32()),
+        ImageFormatTag::Png => render_single_page_png_owned(pdf_bytes, scale.as_f32()),
     }
-    .map_err(|error| error.to_string())
 }
 
 pub async fn get_page_image(
     State(state): State<Arc<AppState>>,
-    Path((session_id, page_param)): Path<(String, ZeroBasedPage)>,
+    Path((session_id, page_param)): Path<(SessionId, ZeroBasedPage)>,
     Query(query): Query<PageImageQuery>,
     headers: HeaderMap,
 ) -> RouteResult<Response> {
-    let translated = query.translated.is_some();
+    let variant = query.variant();
+    let format = if accepts_webp(&headers) {
+        ImageFormatTag::Webp
+    } else {
+        ImageFormatTag::Png
+    };
+    let scale = RenderScale::from_headers(&headers);
     let span = tracing::info_span!(
         "get_page_image",
         %session_id,
         page = page_param.get(),
-        translated
+        variant = variant.as_str(),
+        format = format.as_str(),
+        scale = scale.etag_tag(),
+        cache_status = tracing::field::Empty,
+        semaphore_wait_ms = tracing::field::Empty,
+        bytes = tracing::field::Empty,
     );
     async move {
         let session = state
-            .get_session(&session_id)
+            .get_session(session_id)
             .or_not_found("Session not found")?;
         let page: PageIndex = page_param.into_page_index(session.document())?;
 
-        let format = if accepts_webp(&headers) {
-            ImageFormatTag::Webp
-        } else {
-            ImageFormatTag::Png
-        };
-
-        let scale = headers
-            .get("dpr")
-            .or_else(|| headers.get("sec-ch-dpr"))
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<f32>().ok())
-            .map_or(2.0_f32, |dpr| if dpr < 1.5 { 1.0 } else { 2.0 });
-        let scale_bits = scale.to_bits();
-
-        if translated {
+        if variant == PageVariant::Translated {
             // Retry once if the published snapshot changes mid-render so the
             // returned bytes always match the response ETag.
             for _ in 0..2 {
@@ -193,10 +200,11 @@ pub async fn get_page_image(
                 };
 
                 let etag = format!(
-                    "\"{session_id}-{}-{}-{}-{scale}\"",
+                    "\"{session_id}-{}-{}-{}-{}\"",
                     page.as_usize(),
-                    snapshot.version(),
-                    format.as_str()
+                    snapshot.version().get(),
+                    format.as_str(),
+                    scale.etag_tag()
                 );
                 if if_none_match(&headers, &etag) {
                     let unchanged = session
@@ -205,6 +213,7 @@ pub async fn get_page_image(
                         .or_not_found("Session not found")?
                         .is_some_and(|current| Arc::ptr_eq(&current, &snapshot));
                     if unchanged {
+                        tracing::Span::current().record("cache_status", "not_modified");
                         return image_response(StatusCode::NOT_MODIFIED)
                             .header(header::ETAG, etag)
                             .header(
@@ -222,44 +231,73 @@ pub async fn get_page_image(
                     page,
                     version: snapshot.version(),
                     format,
-                    scale_bits,
+                    scale,
                 };
-                let image_bytes = if let Some(cached) = state.render_cache().get(&cache_key).await {
-                    cached
-                } else {
-                    let pdf_bytes = match state
-                        .page_fs()
-                        .read_file(snapshot.path().to_path_buf())
-                        .await
-                    {
-                        Ok(bytes) => bytes,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            return translated_not_ready();
-                        }
-                        Err(error) => {
-                            return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
-                        }
-                    };
+                let path = snapshot.path().to_path_buf();
+                let outcome = state
+                    .render_cache()
+                    .get_or_render(cache_key, || {
+                        let state = Arc::clone(&state);
+                        let path = path.clone();
+                        async move {
+                            let pdf_bytes = match state.page_fs().read_file(path).await {
+                                Ok(bytes) => bytes,
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                    return Err(RenderCacheError::NotReady);
+                                }
+                                Err(error) => {
+                                    error!(
+                                        %session_id,
+                                        page = page.as_usize(),
+                                        "Failed to read translated page for render: {error}"
+                                    );
+                                    return Err(RenderCacheError::RenderFailed);
+                                }
+                            };
 
-                    let _permit = state
-                        .render_semaphore()
-                        .acquire()
-                        .await
-                        .or_internal_error()?;
-                    let rendered = tokio::task::spawn_blocking(move || {
-                        render_single_page_pdf_bytes(&pdf_bytes, format, scale)
+                            let wait_started = Instant::now();
+                            let Ok(_permit) = state.render_semaphore().acquire().await else {
+                                return Err(RenderCacheError::RenderFailed);
+                            };
+                            tracing::Span::current().record(
+                                "semaphore_wait_ms",
+                                wait_started.elapsed().as_secs_f64() * 1_000.0,
+                            );
+
+                            let rendered = spawn_blocking_traced(move || {
+                                render_single_page_pdf_bytes(pdf_bytes, format, scale)
+                            })
+                            .await
+                            .map_err(|join_error| {
+                                error!(
+                                    %session_id,
+                                    page = page.as_usize(),
+                                    "Translated page render task panicked: {join_error}"
+                                );
+                                RenderCacheError::RenderFailed
+                            })?
+                            .map_err(|render_error| {
+                                error!(
+                                    %session_id,
+                                    page = page.as_usize(),
+                                    "Failed to render translated page: {render_error}"
+                                );
+                                RenderCacheError::RenderFailed
+                            })?;
+                            Ok(Bytes::from(rendered))
+                        }
                     })
-                    .await
-                    .map_err(|error| {
-                        (
+                    .await;
+
+                let outcome = match outcome {
+                    Ok(outcome) => outcome,
+                    Err(RenderCacheError::NotReady) => return translated_not_ready(),
+                    Err(RenderCacheError::RenderFailed) => {
+                        return Err((
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("Render task panicked: {error}"),
-                        )
-                    })?
-                    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
-                    let bytes = Bytes::from(rendered);
-                    state.render_cache().insert(cache_key, bytes.clone()).await;
-                    bytes
+                            PUBLIC_RENDER_ERROR.to_string(),
+                        ));
+                    }
                 };
 
                 let unchanged = session
@@ -270,6 +308,12 @@ pub async fn get_page_image(
                 if !unchanged {
                     continue;
                 }
+
+                let cache_status = outcome.cache_status();
+                let image_bytes = outcome.into_bytes();
+                let current_span = tracing::Span::current();
+                current_span.record("cache_status", cache_status);
+                current_span.record("bytes", image_bytes.len());
 
                 return image_response(StatusCode::OK)
                     .header(header::CONTENT_TYPE, format.content_type())
@@ -286,11 +330,13 @@ pub async fn get_page_image(
         }
 
         let etag = format!(
-            "\"orig-{session_id}-{}-{}-{scale}\"",
+            "\"orig-{session_id}-{}-{}-{}\"",
             page.as_usize(),
-            format.as_str()
+            format.as_str(),
+            scale.etag_tag()
         );
         if if_none_match(&headers, &etag) {
+            tracing::Span::current().record("cache_status", "not_modified");
             return image_response(StatusCode::NOT_MODIFIED)
                 .header(header::ETAG, etag)
                 .header(header::CACHE_CONTROL, "private, max-age=3600, immutable")
@@ -302,33 +348,60 @@ pub async fn get_page_image(
             session_id: session.id(),
             page,
             format,
-            scale_bits,
+            scale,
         };
-        let image_bytes = if let Some(cached) = state.render_cache().get(&cache_key).await {
-            cached
-        } else {
-            let doc = session.document().clone();
-            let _permit = state
-                .render_semaphore()
-                .acquire()
-                .await
-                .or_internal_error()?;
-            let rendered = tokio::task::spawn_blocking(move || match format {
-                ImageFormatTag::Webp => render_page_webp(&doc, page, scale),
-                ImageFormatTag::Png => render_page(&doc, page, scale),
+        let outcome = state
+            .render_cache()
+            .get_or_render(cache_key, || {
+                let state = Arc::clone(&state);
+                let doc = session.document().clone();
+                async move {
+                    let wait_started = Instant::now();
+                    let Ok(_permit) = state.render_semaphore().acquire().await else {
+                        return Err(RenderCacheError::RenderFailed);
+                    };
+                    tracing::Span::current().record(
+                        "semaphore_wait_ms",
+                        wait_started.elapsed().as_secs_f64() * 1_000.0,
+                    );
+
+                    let rendered = spawn_blocking_traced(move || match format {
+                        ImageFormatTag::Webp => render_page_webp(&doc, page, scale.as_f32()),
+                        ImageFormatTag::Png => render_page(&doc, page, scale.as_f32()),
+                    })
+                    .await
+                    .map_err(|join_error| {
+                        error!(
+                            %session_id,
+                            page = page.as_usize(),
+                            "Original page render task panicked: {join_error}"
+                        );
+                        RenderCacheError::RenderFailed
+                    })?
+                    .map_err(|render_error| {
+                        error!(
+                            %session_id,
+                            page = page.as_usize(),
+                            "Failed to render original page: {render_error}"
+                        );
+                        RenderCacheError::RenderFailed
+                    })?;
+                    Ok(Bytes::from(rendered))
+                }
             })
             .await
-            .map_err(|error| {
+            .map_err(|_| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Render task panicked: {error}"),
+                    PUBLIC_RENDER_ERROR.to_string(),
                 )
-            })?
-            .or_internal_error()?;
-            let bytes = Bytes::from(rendered);
-            state.render_cache().insert(cache_key, bytes.clone()).await;
-            bytes
-        };
+            })?;
+
+        let cache_status = outcome.cache_status();
+        let image_bytes = outcome.into_bytes();
+        let current_span = tracing::Span::current();
+        current_span.record("cache_status", cache_status);
+        current_span.record("bytes", image_bytes.len());
 
         image_response(StatusCode::OK)
             .header(header::CONTENT_TYPE, format.content_type())
@@ -343,20 +416,24 @@ pub async fn get_page_image(
 
 pub async fn get_page_view(
     State(state): State<Arc<AppState>>,
-    Path((session_id, url_page)): Path<(String, OneBasedPage)>,
+    Path((session_id, url_page)): Path<(SessionId, OneBasedPage)>,
     Query(query): Query<PageViewQuery>,
 ) -> RouteResult<Response> {
-    render_viewer_fragment(&state, session_id, url_page, query.mode.as_deref(), None).await
+    let span = tracing::info_span!("get_page_view", %session_id, page = url_page.get());
+    render_viewer_fragment(&state, session_id, url_page, query.mode.as_deref(), None)
+        .instrument(span)
+        .await
 }
 
 pub async fn get_page_view_query(
     State(state): State<Arc<AppState>>,
-    Path(session_id): Path<String>,
+    Path(session_id): Path<SessionId>,
     Query(query): Query<PageViewQuery>,
 ) -> RouteResult<Response> {
     let url_page = query
         .page
         .unwrap_or_else(|| OneBasedPage::new(NonZeroUsize::MIN));
+    let span = tracing::info_span!("get_page_view_query", %session_id, page = url_page.get());
     render_viewer_fragment(
         &state,
         session_id,
@@ -364,34 +441,45 @@ pub async fn get_page_view_query(
         query.mode.as_deref(),
         Some(url_page),
     )
+    .instrument(span)
     .await
 }
 
 pub async fn set_view_mode(
     State(state): State<Arc<AppState>>,
-    Path((session_id, url_page, mode)): Path<(String, OneBasedPage, String)>,
+    Path((session_id, url_page, new_mode)): Path<(SessionId, OneBasedPage, ViewMode)>,
 ) -> RouteResult<ViewModeTemplate> {
-    let new_mode = match mode.as_str() {
-        "both" => ViewMode::Both,
-        "translated" => ViewMode::TranslatedOnly,
-        _ => return Err((StatusCode::BAD_REQUEST, "Invalid view mode".to_string())),
-    };
+    let span = tracing::info_span!(
+        "set_view_mode",
+        %session_id,
+        page = url_page.get(),
+        mode = new_mode.query_value()
+    );
+    async move {
+        let session = state
+            .get_session(session_id)
+            .or_not_found("Session not found")?;
+        let page = url_page.into_page_index(session.document())?;
+        let snapshot = session
+            .set_view_mode(page, new_mode)
+            .await
+            .or_not_found("Session not found")?;
+        let page_count = NonZeroUsize::new(snapshot.page_count).ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Document contains no pages".to_string(),
+            )
+        })?;
 
-    let session = state
-        .get_session(&session_id)
-        .or_not_found("Session not found")?;
-    let page = url_page.into_page_index(session.document())?;
-    let snapshot = session
-        .view_snapshot(page)
-        .await
-        .or_not_found("Session not found")?;
-
-    Ok(ViewModeTemplate::new(
-        session_id,
-        page,
-        snapshot.page_count,
-        snapshot.page_version.is_some(),
-        snapshot.settings.auto_translate,
-        new_mode,
-    ))
+        Ok(ViewModeTemplate::new(
+            session_id,
+            page,
+            page_count,
+            PageStatus::from_version(snapshot.page_version),
+            snapshot.settings.auto_translate,
+            new_mode,
+        ))
+    }
+    .instrument(span)
+    .await
 }

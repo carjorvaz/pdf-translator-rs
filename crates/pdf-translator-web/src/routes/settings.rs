@@ -1,5 +1,3 @@
-//! Session settings routes.
-
 use std::sync::Arc;
 
 use axum::extract::{Form, Path, State};
@@ -8,13 +6,13 @@ use pdf_translator_core::{Lang, NormalizedRgb, source_languages};
 use tracing::Instrument;
 
 use super::SettingsForm;
-use crate::helpers::{OptionExt, RouteResult};
+use crate::helpers::{OptionExt, RouteResult, SessionId};
 use crate::state::{AppState, SettingsUpdate};
-use crate::templates::{AutoTranslateState, AutoTranslateToggleTemplate, SettingsClearedTemplate};
+use crate::templates::{AutoTranslateToggleTemplate, SettingsClearedTemplate};
 
 pub async fn update_settings(
     State(state): State<Arc<AppState>>,
-    Path(session_id): Path<String>,
+    Path(session_id): Path<SessionId>,
     Form(update): Form<SettingsForm>,
 ) -> RouteResult<SettingsClearedTemplate> {
     let span = tracing::info_span!("update_settings", %session_id);
@@ -61,7 +59,7 @@ pub async fn update_settings(
         };
 
         let session = state
-            .get_session(&session_id)
+            .get_session(session_id)
             .or_not_found("Session not found")?;
         session
             .update_settings(SettingsUpdate {
@@ -80,20 +78,20 @@ pub async fn update_settings(
 
 pub async fn toggle_auto_translate(
     State(state): State<Arc<AppState>>,
-    Path(session_id): Path<String>,
+    Path(session_id): Path<SessionId>,
 ) -> RouteResult<AutoTranslateToggleTemplate> {
     let span = tracing::info_span!("toggle_auto_translate", %session_id);
     async move {
         let session = state
-            .get_session(&session_id)
+            .get_session(session_id)
             .or_not_found("Session not found")?;
-        let enabled = session
+        let auto_translate = session
             .toggle_auto_translate()
             .await
             .or_not_found("Session not found")?;
         Ok(AutoTranslateToggleTemplate {
             session_id,
-            auto_translate: AutoTranslateState::from_bool(enabled),
+            auto_translate,
         })
     }
     .instrument(span)

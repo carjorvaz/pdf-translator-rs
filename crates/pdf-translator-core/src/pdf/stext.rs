@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_cmap::BfString;
@@ -10,6 +11,7 @@ use hayro_interpret::{
     InterpreterCache, InterpreterSettings, RenderContent, SoftMask, TransformExt, interpret_page,
 };
 use skrifa::raw::TableProvider as _;
+use tracing::info_span;
 
 use super::geometry::BoundingBox;
 use super::subset::strip_subset_prefix;
@@ -48,20 +50,94 @@ pub(super) struct PageTextExtraction {
     pub page_bbox: BoundingBox,
     pub blocks: Vec<ExtractedBlock>,
     pub semantic_spans: Vec<TextBlock>,
+    pub glyph_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GlyphText {
+    Empty,
+    Single(char),
+    Multi(Box<str>),
+}
+
+impl GlyphText {
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn is_all_whitespace(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Single(ch) => ch.is_whitespace(),
+            Self::Multi(s) => s.chars().all(char::is_whitespace),
+        }
+    }
+
+    fn push_to(&self, out: &mut String) {
+        match self {
+            Self::Empty => {}
+            Self::Single(ch) => out.push(*ch),
+            Self::Multi(s) => out.push_str(s),
+        }
+    }
+
+    fn count_directional_chars(&self) -> (usize, usize) {
+        match self {
+            Self::Empty => (0, 0),
+            Self::Single(ch) => {
+                if is_rtl_char(*ch) {
+                    (1, 1)
+                } else if ch.is_alphabetic() {
+                    (0, 1)
+                } else {
+                    (0, 0)
+                }
+            }
+            Self::Multi(s) => {
+                let mut rtl = 0;
+                let mut strong = 0;
+                for ch in s.chars() {
+                    if is_rtl_char(ch) {
+                        rtl += 1;
+                        strong += 1;
+                    } else if ch.is_alphabetic() {
+                        strong += 1;
+                    }
+                }
+                (rtl, strong)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaselineAngle {
+    Horizontal,
+    Rotated90,
+    Rotated180,
+    Rotated270,
+    Oblique,
 }
 
 #[derive(Debug, Clone)]
 struct RawGlyph {
-    text: String,
+    text: GlyphText,
     origin_x: f32,
     origin_y: f32,
     advance_x: f32,
     bbox: BoundingBox,
     font_size: f32,
     em_x: f32,
-    angle_bucket: u8,
+    angle: BaselineAngle,
     seq: usize,
     is_whitespace: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PrevGlyphSpan {
+    origin: f32,
+    end: f32,
+    em_width: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,12 +188,64 @@ impl FillRunSignature {
     }
 }
 
+enum SpanAccum {
+    Unverified {
+        bbox: Option<BoundingBox>,
+        font_size: f32,
+        fallback_glyphs: Vec<RawGlyph>,
+    },
+    Verified {
+        bbox: BoundingBox,
+        font_size: f32,
+    },
+}
+
 struct ActiveTranslationSpan {
     text: String,
-    bbox: Option<BoundingBox>,
-    font_size: f32,
-    uses_translation_font: bool,
-    fallback_glyphs: Vec<RawGlyph>,
+    accum: SpanAccum,
+}
+
+impl ActiveTranslationSpan {
+    fn record_glyph(&mut self, raw_glyph: RawGlyph, uses_translation_font: bool) {
+        let next_bbox = raw_glyph.bbox;
+        let next_size = raw_glyph.font_size;
+        let prev = std::mem::replace(
+            &mut self.accum,
+            SpanAccum::Verified {
+                bbox: next_bbox,
+                font_size: next_size,
+            },
+        );
+        self.accum = match prev {
+            SpanAccum::Verified { bbox, font_size } => SpanAccum::Verified {
+                bbox: union_bbox(Some(bbox), next_bbox),
+                font_size: font_size.max(next_size),
+            },
+            SpanAccum::Unverified {
+                bbox,
+                font_size,
+                mut fallback_glyphs,
+            } => {
+                let merged_bbox = union_bbox(bbox, next_bbox);
+                let merged_size = font_size.max(next_size);
+                if uses_translation_font {
+                    SpanAccum::Verified {
+                        bbox: merged_bbox,
+                        font_size: merged_size,
+                    }
+                } else {
+                    if !raw_glyph.text.is_empty() && fallback_glyphs.len() < MAX_EXTRACTED_GLYPHS {
+                        fallback_glyphs.push(raw_glyph);
+                    }
+                    SpanAccum::Unverified {
+                        bbox: Some(merged_bbox),
+                        font_size: merged_size,
+                        fallback_glyphs,
+                    }
+                }
+            }
+        };
+    }
 }
 
 enum MarkedContentState {
@@ -185,8 +313,10 @@ impl TextExtractDevice {
             })
             .unwrap_or((DEFAULT_ASCENDER_1000, DEFAULT_DESCENDER_1000));
 
-        self.font_metrics_cache
-            .insert(font_data.cache_key, computed);
+        if self.font_metrics_cache.len() < MAX_PAGE_FONTS_INSPECTED {
+            self.font_metrics_cache
+                .insert(font_data.cache_key, computed);
+        }
         computed
     }
 
@@ -200,26 +330,39 @@ impl TextExtractDevice {
             Some(BfString::Char(ch)) => {
                 if ch == '\0' {
                     if allow_unmapped {
-                        String::new()
+                        GlyphText::Empty
                     } else {
                         return None;
                     }
                 } else {
-                    ch.to_string()
+                    GlyphText::Single(ch)
                 }
             }
             Some(BfString::String(s)) => {
-                let cleaned: String = s.chars().filter(|&ch| ch != '\0').collect();
-                if cleaned.is_empty() && !allow_unmapped {
-                    return None;
+                let mut iter = s.chars().filter(|&ch| ch != '\0');
+                match (iter.next(), iter.next()) {
+                    (None, _) => {
+                        if allow_unmapped {
+                            GlyphText::Empty
+                        } else {
+                            return None;
+                        }
+                    }
+                    (Some(ch), None) => GlyphText::Single(ch),
+                    (Some(first), Some(second)) => {
+                        let mut buf = String::with_capacity(s.len());
+                        buf.push(first);
+                        buf.push(second);
+                        buf.extend(iter);
+                        GlyphText::Multi(buf.into_boxed_str())
+                    }
                 }
-                cleaned
             }
             None => {
                 if glyph.char_code() == 32 {
-                    " ".to_string()
+                    GlyphText::Single(' ')
                 } else if allow_unmapped {
-                    String::new()
+                    GlyphText::Empty
                 } else {
                     return None;
                 }
@@ -285,8 +428,8 @@ impl TextExtractDevice {
         #[allow(clippy::cast_possible_truncation)]
         let advance_x = (adv_end.x - tx) as f32;
 
-        let angle_bucket = quantize_baseline_angle(xx, xy);
-        let is_whitespace = text.chars().all(char::is_whitespace);
+        let angle = quantize_baseline_angle(xx, xy);
+        let is_whitespace = text.is_all_whitespace();
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
 
@@ -301,7 +444,7 @@ impl TextExtractDevice {
                 bbox: BoundingBox::new(min_x, min_y, max_x, max_y),
                 font_size,
                 em_x,
-                angle_bucket,
+                angle,
                 seq,
                 is_whitespace,
             },
@@ -328,26 +471,32 @@ impl TextExtractDevice {
         let text = decode_utf16_pdf_string(raw_text.as_bytes())?;
         Some(ActiveTranslationSpan {
             text,
-            bbox: None,
-            font_size: 0.0,
-            uses_translation_font: false,
-            fallback_glyphs: Vec::new(),
+            accum: SpanAccum::Unverified {
+                bbox: None,
+                font_size: 0.0,
+                fallback_glyphs: Vec::new(),
+            },
         })
     }
 
     fn finish_translation_span(&mut self, span: ActiveTranslationSpan) {
-        if !span.uses_translation_font || span.text.is_empty() {
-            for glyph in span.fallback_glyphs {
-                if self.glyphs.len() < MAX_EXTRACTED_GLYPHS {
-                    self.glyphs.push(glyph);
+        let (raw_bbox, font_size) = match span.accum {
+            SpanAccum::Unverified {
+                fallback_glyphs, ..
+            } => {
+                for glyph in fallback_glyphs {
+                    if self.glyphs.len() < MAX_EXTRACTED_GLYPHS {
+                        self.glyphs.push(glyph);
+                    }
                 }
+                return;
             }
-            return;
-        }
-        let Some(raw_bbox) = span.bbox else {
-            return;
+            SpanAccum::Verified { bbox, font_size } => (bbox, font_size),
         };
-        if self.semantic_spans.len() >= MAX_ACTUAL_TEXT_SPANS || span.font_size <= 0.0 {
+        if span.text.is_empty()
+            || self.semantic_spans.len() >= MAX_ACTUAL_TEXT_SPANS
+            || font_size <= 0.0
+        {
             return;
         }
         let bbox = BoundingBox::new(
@@ -363,7 +512,7 @@ impl TextExtractDevice {
         self.semantic_spans.push(TextBlock {
             text: span.text,
             bbox,
-            font_size: span.font_size.clamp(6.0, 36.0),
+            font_size: font_size.clamp(6.0, 36.0),
             line_count,
             line_bboxes: vec![bbox],
             alignment: TextAlignment::Left,
@@ -488,15 +637,7 @@ impl Device<'_> for TextExtractDevice {
             };
 
             if let MarkedContentState::InTranslationSpan { span, .. } = &mut self.marked {
-                span.uses_translation_font |= uses_translation_font;
-                span.font_size = span.font_size.max(raw_glyph.font_size);
-                span.bbox = Some(union_bbox(span.bbox, raw_glyph.bbox));
-                if !span.uses_translation_font
-                    && !raw_glyph.text.is_empty()
-                    && span.fallback_glyphs.len() < MAX_EXTRACTED_GLYPHS
-                {
-                    span.fallback_glyphs.push(raw_glyph);
-                }
+                span.record_glyph(raw_glyph, uses_translation_font);
             } else {
                 self.glyphs.push(raw_glyph);
             }
@@ -509,32 +650,64 @@ pub(super) fn extract_structured_page(page: &Page<'_>) -> PageTextExtraction {
     let page_bbox = BoundingBox::new(0.0, 0.0, page_w, page_h);
     let allow_translation_spans = page_has_valid_translation_fonts(page);
 
-    let initial_transform = page.initial_transform(true).to_kurbo();
-    let target = Rect::new(0.0, 0.0, f64::from(page_w), f64::from(page_h));
-    let cache = InterpreterCache::new();
-    let settings = InterpreterSettings {
-        render_content: RenderContent::PAGE,
-        ..InterpreterSettings::default()
-    };
-    let mut context = Context::new(initial_transform, target, &cache, page.xref(), settings);
     let mut device = TextExtractDevice::new(page_bbox, allow_translation_spans);
-
-    interpret_page(page, &mut context, &mut device);
-
-    // Flush any unclosed translation span cleanly.
-    if let MarkedContentState::InTranslationSpan { span, .. } =
-        std::mem::replace(&mut device.marked, MarkedContentState::Outside)
     {
-        device.finish_translation_span(span);
+        let span = info_span!(
+            "stext_interpret",
+            glyph_count = tracing::field::Empty,
+            semantic_spans = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+        );
+        let _guard = span.enter();
+        let started = Instant::now();
+
+        let initial_transform = page.initial_transform(true).to_kurbo();
+        let target = Rect::new(0.0, 0.0, f64::from(page_w), f64::from(page_h));
+        let cache = InterpreterCache::new();
+        let settings = InterpreterSettings {
+            render_content: RenderContent::PAGE,
+            ..InterpreterSettings::default()
+        };
+        let mut context = Context::new(initial_transform, target, &cache, page.xref(), settings);
+        interpret_page(page, &mut context, &mut device);
+
+        if let MarkedContentState::InTranslationSpan { span: active, .. } =
+            std::mem::replace(&mut device.marked, MarkedContentState::Outside)
+        {
+            device.finish_translation_span(active);
+        }
+
+        span.record("glyph_count", device.glyphs.len());
+        span.record("semantic_spans", device.semantic_spans.len());
+        span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
     }
 
-    let lines = cluster_glyphs_into_lines(device.glyphs, page_bbox);
-    let blocks = cluster_lines_into_blocks(&lines);
+    let glyph_count = device.glyphs.len();
+    let blocks = {
+        let span = info_span!(
+            "stext_cluster",
+            glyphs = glyph_count,
+            lines = tracing::field::Empty,
+            blocks = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+        );
+        let _guard = span.enter();
+        let started = Instant::now();
+
+        let lines = cluster_glyphs_into_lines(device.glyphs, page_bbox);
+        let blocks = cluster_lines_into_blocks(&lines);
+
+        span.record("lines", lines.len());
+        span.record("blocks", blocks.len());
+        span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+        blocks
+    };
 
     PageTextExtraction {
         page_bbox,
         blocks,
         semantic_spans: device.semantic_spans,
+        glyph_count,
     }
 }
 
@@ -591,18 +764,18 @@ fn glyph_uses_translation_font(glyph: &Glyph<'_>) -> bool {
     ) || stripped.starts_with(b"PDFTranslator-")
 }
 
-fn quantize_baseline_angle(a: f64, b: f64) -> u8 {
+fn quantize_baseline_angle(a: f64, b: f64) -> BaselineAngle {
     let angle = b.atan2(a).to_degrees();
     if angle.abs() <= 15.0 {
-        0
+        BaselineAngle::Horizontal
     } else if (angle - 90.0).abs() <= 15.0 {
-        1
+        BaselineAngle::Rotated90
     } else if angle.abs() >= 165.0 {
-        2
+        BaselineAngle::Rotated180
     } else if (angle + 90.0).abs() <= 15.0 {
-        3
+        BaselineAngle::Rotated270
     } else {
-        4
+        BaselineAngle::Oblique
     }
 }
 
@@ -635,7 +808,9 @@ fn cluster_glyphs_into_lines(glyphs: Vec<RawGlyph>, page_bbox: BoundingBox) -> V
 
     let mut horizontal: Vec<RawGlyph> = glyphs
         .into_iter()
-        .filter(|glyph| glyph.angle_bucket == 0 && glyph_visible_on_page(glyph, page_bbox))
+        .filter(|glyph| {
+            glyph.angle == BaselineAngle::Horizontal && glyph_visible_on_page(glyph, page_bbox)
+        })
         .collect();
     if horizontal.is_empty() {
         return Vec::new();
@@ -700,7 +875,6 @@ fn cluster_glyphs_into_lines(glyphs: Vec<RawGlyph>, page_bbox: BoundingBox) -> V
             }
         }
 
-        // Split horizontal row into column segments on large gutters.
         let mut segments: Vec<Vec<RawGlyph>> = Vec::new();
         let mut current_segment: Vec<RawGlyph> = Vec::new();
         let mut last_non_ws_end_x: Option<f32> = None;
@@ -768,33 +942,28 @@ fn assemble_line(mut glyphs: Vec<RawGlyph>) -> Option<ExtractedLine> {
             }
         }
         prev_non_ws_seq = Some(glyph.seq);
-        for ch in glyph.text.chars() {
-            if is_rtl_char(ch) {
-                rtl_chars += 1;
-                strong_chars += 1;
-            } else if ch.is_alphabetic() {
-                strong_chars += 1;
-            }
-        }
+        let (rtl, strong) = glyph.text.count_directional_chars();
+        rtl_chars += rtl;
+        strong_chars += strong;
     }
 
     if non_ws_count == 0 {
         return None;
     }
 
-    // If a predominantly RTL line was emitted in logical right-to-left stream
-    // order (visual x decreases as stream sequence increases), restore logical order.
+    // Restore logical order when a predominantly RTL line was emitted in
+    // right-to-left visual stream order.
     let reverse_rtl_order =
         strong_chars > 0 && rtl_chars * 2 >= strong_chars && rtl_stream_pairs > ltr_stream_pairs;
     if reverse_rtl_order {
         glyphs.reverse();
     }
 
-    let mut text = String::new();
+    let mut text = String::with_capacity(non_ws_count.saturating_mul(2));
     let mut bbox: Option<BoundingBox> = None;
     let mut font_sizes: Vec<f32> = Vec::with_capacity(non_ws_count);
     let mut baselines: Vec<f32> = Vec::with_capacity(non_ws_count);
-    let mut prev_non_ws: Option<(f32, f32, f32)> = None; // (origin_x, end_x, em_x)
+    let mut prev_non_ws: Option<PrevGlyphSpan> = None;
     let mut pending_space = false;
 
     for glyph in &glyphs {
@@ -806,12 +975,12 @@ fn assemble_line(mut glyphs: Vec<RawGlyph>) -> Option<ExtractedLine> {
         }
 
         let end_x = (glyph.origin_x + glyph.advance_x.max(0.0)).max(glyph.bbox.x1);
-        if let Some((prev_origin_x, prev_end_x, prev_em_x)) = prev_non_ws {
-            let ref_em_x = prev_em_x.min(glyph.em_x);
+        if let Some(prev) = prev_non_ws {
+            let ref_em_x = prev.em_width.min(glyph.em_x);
             let gap = if reverse_rtl_order {
-                prev_origin_x - end_x
+                prev.origin - end_x
             } else {
-                glyph.origin_x - prev_end_x
+                glyph.origin_x - prev.end
             };
             let needs_space = pending_space || gap > 0.18 * ref_em_x;
             if needs_space && !text.ends_with(' ') {
@@ -819,11 +988,15 @@ fn assemble_line(mut glyphs: Vec<RawGlyph>) -> Option<ExtractedLine> {
             }
         }
         pending_space = false;
-        text.push_str(&glyph.text);
+        glyph.text.push_to(&mut text);
         bbox = Some(union_bbox(bbox, glyph.bbox));
         font_sizes.push(glyph.font_size);
         baselines.push(glyph.origin_y);
-        prev_non_ws = Some((glyph.origin_x, end_x, glyph.em_x));
+        prev_non_ws = Some(PrevGlyphSpan {
+            origin: glyph.origin_x,
+            end: end_x,
+            em_width: glyph.em_x,
+        });
     }
 
     let trimmed = text.trim();
@@ -854,18 +1027,51 @@ fn cluster_lines_into_blocks(lines: &[ExtractedLine]) -> Vec<ExtractedBlock> {
         return Vec::new();
     }
 
+    let mut by_baseline: Vec<usize> = (0..lines.len()).collect();
+    by_baseline.sort_by(|&left, &right| lines[left].baseline_y.total_cmp(&lines[right].baseline_y));
+    let mut rank_by_line = vec![0_usize; lines.len()];
+    for (rank, &line_idx) in by_baseline.iter().enumerate() {
+        rank_by_line[line_idx] = rank;
+    }
+
     let mut blocks: Vec<OpenBlock> = Vec::new();
+    let mut row_siblings: Vec<BoundingBox> = Vec::new();
 
     for (line_idx, line) in lines.iter().enumerate() {
-        // Check if another line sits side-by-side in the same horizontal band.
+        row_siblings.clear();
+        let max_band = 0.5 * line.font_size;
+        let rank = rank_by_line[line_idx];
+        let mut cursor = rank;
+        while cursor > 0 {
+            cursor -= 1;
+            let other_idx = by_baseline[cursor];
+            let other = &lines[other_idx];
+            let dy = (other.baseline_y - line.baseline_y).abs();
+            if dy > max_band {
+                break;
+            }
+            if dy <= 0.5 * other.font_size.min(line.font_size) {
+                row_siblings.push(other.bbox);
+            }
+        }
+        let mut cursor = rank + 1;
+        while cursor < by_baseline.len() {
+            let other_idx = by_baseline[cursor];
+            let other = &lines[other_idx];
+            let dy = (other.baseline_y - line.baseline_y).abs();
+            if dy > max_band {
+                break;
+            }
+            if dy <= 0.5 * other.font_size.min(line.font_size) {
+                row_siblings.push(other.bbox);
+            }
+            cursor += 1;
+        }
+
         let has_same_row_sibling = |candidate_bbox: BoundingBox| {
-            lines.iter().enumerate().any(|(other_idx, other)| {
-                other_idx != line_idx
-                    && (other.baseline_y - line.baseline_y).abs()
-                        <= 0.5 * other.font_size.min(line.font_size)
-                    && other.bbox.x0 < candidate_bbox.x1
-                    && candidate_bbox.x0 < other.bbox.x1
-            })
+            row_siblings
+                .iter()
+                .any(|other| other.x0 < candidate_bbox.x1 && candidate_bbox.x0 < other.x1)
         };
 
         let matching_block = blocks
@@ -884,7 +1090,6 @@ fn cluster_lines_into_blocks(lines: &[ExtractedLine]) -> Vec<ExtractedBlock> {
                     return None;
                 }
 
-                // Lines must horizontally overlap the candidate block (same column).
                 let overlaps_x = line.bbox.x0 < block.bbox.x1 && block.bbox.x0 < line.bbox.x1;
                 if !overlaps_x {
                     return None;
@@ -934,8 +1139,9 @@ fn median_f32(values: &mut [f32]) -> Option<f32> {
     if values.is_empty() {
         return None;
     }
-    values.sort_by(f32::total_cmp);
-    Some(values[values.len() / 2])
+    let mid = values.len() / 2;
+    let (_, median, _) = values.select_nth_unstable_by(mid, f32::total_cmp);
+    Some(*median)
 }
 
 const fn is_rtl_char(ch: char) -> bool {

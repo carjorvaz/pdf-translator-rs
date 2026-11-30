@@ -4,26 +4,26 @@ Workspace for `pdf-translator-rs` (Rust 2024, Nix-pinned dependencies, colocated
 
 ## Layout
 
-- `crates/pdf-translator-core/`: pure-Rust PDF backend (`hayro 0.9` + `hayro-interpret`/`hayro-syntax`, single-parse `Arc<Pdf>`, TigerStyle `stext` extraction with in-pass `/PDFTranslator` `/ActualText` isolation), geometry, layout/shaping, embedded Noto fonts, TrueType subsetting, overlay generation, caching, OpenAI-compatible translator.
-- `crates/pdf-translator-cli/`: `pdf-translate` batch CLI binary (no `webp`/`libwebp-sys`).
-- `crates/pdf-translator-web/`: `pdf-translator-web` Axum + HTMX/Askama web server (`templates/`, `static/`).
+- `crates/pdf-translator-core/`: pure-Rust PDF backend (`hayro 0.9` + `hayro-interpret`/`hayro-syntax`, single-parse `Arc<Pdf>` extractor/writer + `flate2`, TigerStyle `stext` extraction with in-pass `/PDFTranslator` `/ActualText` isolation), geometry, layout/shaping, embedded Noto fonts, TrueType subsetting & document-level subset merging in `combine_pdfs`, overlay generation, read-only `DotEnv`, lock-free cache actors, pure-Rust `image-webp`/`png` encoding, `rustls-tls` OpenAI-compatible translator, and OTLP/HTTP JSON telemetry.
+- `crates/pdf-translator-cli/`: `pdf-translate` batch CLI binary (`default-features = false`, bounded `buffer_unordered` concurrency).
+- `crates/pdf-translator-web/`: `pdf-translator-web` Axum + HTMX/Askama web server (`templates/`, `static/`) with lock-free Tokio actors (`SessionRegistryActor`, `SessionActor`, `RenderCacheActor`).
 - `scripts/verify`: Nix-backed verification & hillclimbing runner (`--quick`, `--bench`, `--bench-json`). `scripts/visual-regression`: visual golden verify/update. `scripts/fable-regression`: opt-in archive.org scan regression.
 
 ## Hard Rules
 
-- **No agent-written unit tests**: Do NOT add `#[cfg(test)]` modules or micro unit tests inside `src/`. Put verification in:
+- **No agent-written unit tests**: Do NOT add `#[cfg(test)]` modules, `#[cfg(...test...)]`/`#[cfg_attr(...test...)]`, or `#[test]` inside `src/`. Put verification in:
   - Deterministic Simulation Tests (`crates/*/tests/dst_*.rs`)
   - Poppler differential tests (`crates/pdf-translator-core/tests/differential_poppler.rs`)
   - Behavior/integration and visual regression suites (`crates/*/tests/integration.rs`, `crates/pdf-translator-core/tests/visual_regression.rs`, `crates/pdf-translator-cli/tests/*.rs`)
   - Measurable benchmarks (`crates/pdf-translator-core/benches/pipeline.rs`)
 - **No `.skills/` or `docs/` directories**: Keep agent rules here and user docs in `README.md`.
-- **No filler comments**: Never write section banners (`// ===`), paraphrase comments, or PR/fix labels. Encode invariants in types; comment only non-obvious safety, PDF-spec, or ordering invariants that types cannot express.
+- **No filler comments**: Never write section banners (`// ===`, `// ---`), paraphrase comments, or PR/fix labels. Encode invariants in types; comment only non-obvious safety, PDF-spec, or ordering invariants that types cannot express.
 - **Type-encoded state machines**: Replace ad-hoc booleans, `Option` pairs, raw unchecked strings/floats, and runtime-checked state combos with Rust types so invalid states are unrepresentable at compile time.
-- **Lock-free concurrency**: Never hold a `Mutex`/`RwLock` guard across `.await` or coordinate shared mutable state with ad-hoc locks; use Tokio actors with typed message channels and explicit ownership.
+- **Lock-free concurrency**: Never use `Mutex`, `RwLock`, or `PoisonError` in `crates/*/src/`; coordinate shared mutable state with lock-free Tokio actors, typed channels, and explicit ownership.
 - **Parallelize independent async work**: Use `tokio::join!` and bounded `futures::stream::buffer_unordered` instead of sequential `.await` loops.
 - **TigerStyle discipline**: Enforce explicit upper bounds on every allocation, queue, retry, cache, and file size; assert invariants explicitly; never fall back silently in ways that return corrupted output or poison caches.
-- **Pure-Rust PDF backend**: Keep PDF parsing, rendering, and `stext` extraction 100% pure Rust on `hayro 0.9` (`Arc<Pdf>` single parse, in-pass `/PDFTranslator` `/ActualText` isolation, workspace `#![deny(unsafe_code)]`); never reintroduce C PDF engines (`mupdf`, `mujs`) or `bindgen`.
-- **Fonts, caching & observability**: Subset embedded TrueType `FontFile2` streams to used glyphs (respecting `OS/2 fsType` no-subsetting bit, with `ABCDEF+` prefixes and Poppler/`hayro` parity); preserve non-poisoning page- and block-level translation caching; keep structured `tracing` spans with optional OTLP export activated only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+- **Pure-Rust stack**: Keep PDF parsing/rendering/extraction/writing (`hayro 0.9` + `flate2`), image encoding (`png`/`image-webp`), and TLS (`rustls-tls`) free of external C libraries and git dependencies (workspace `#![deny(unsafe_code)]`, zero `#[allow(unsafe_code)]`); never reintroduce `mupdf`, `mujs`, `bindgen`, `pdfium`, `libwebp-sys`, `openssl-sys`, `security-framework-sys`, `schannel`, `lopdf`, `dotenvy`, `indicatif`, `mime_guess`, or `git+` dependencies in `Cargo.lock`.
+- **Fonts, caching & observability**: Subset embedded TrueType `FontFile2` streams to used glyphs (respecting `OS/2 fsType` no-subsetting bit, with `ABCDEF+` prefixes, document-level subset merging in `combine_pdfs`, and Poppler/`hayro` parity); preserve non-poisoning, PDF-validated page- and block-level translation caching; keep structured `tracing` spans (propagated across all `spawn_blocking` and actor boundaries) with optional OTLP export activated only when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set.
 
 ## Build & Verification Environment
 
@@ -49,7 +49,7 @@ nix develop --command env \
 ```
 
 - Workspace lints (`Cargo.toml`) enforce `unsafe_code = "deny"`, `correctness = "deny"`, `pedantic`/`nursery`/`cargo`, and `unwrap_used`/`expect_used`/`panic`/`print_stdout`/`print_stderr` across `--all-targets`. Handle errors explicitly in production code; keep any test-only `#![allow(...)]` scoped tightly to integration/DST test binaries.
-- `nix flake check` runs packages (`doCheck = false`), `fmt`, `clippy`, `doc`, and `test` (plus Linux-only `nixos-service`); avoid it on low-disk hosts where `/nix/store` space is constrained.
+- `nix flake check` runs packages (`doCheck = false`), `static-checks`, `fmt`, `clippy`, `doc`, and `test` (with `poppler-utils`, plus Linux-only `nixos-service`); avoid it on low-disk hosts where `/nix/store` space is constrained.
 - Poppler differential oracles are bundled in `devShell`: `pdfinfo`, `pdffonts`, `pdftoppm`, `pdftotext`. Run them via `nix develop --command` instead of guessing PDF structure, font deduplication, text extraction, or raster output.
 - VCS is colocated Git + Jujutsu (`.git/` + `.jj/`). Concurrent workers sharing a worktree must not run `git add`, `git commit`, `git mv`, or `jj` write commands simultaneously.
 

@@ -15,25 +15,15 @@ path = "src/main.rs"
 
 [dependencies]
 pdf-translator-core = { path = "../pdf-translator-core", default-features = false }
-
-# Async runtime
 tokio = { workspace = true }
-
-# CLI
+futures = { workspace = true }
 clap = { workspace = true }
-
-# Environment
-dotenvy = { workspace = true }
-
-# Error handling
 anyhow = { workspace = true }
-
-# Logging
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-# Progress
-indicatif = "0.18"
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "process"] }
 
 [lints]
 workspace = true

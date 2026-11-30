@@ -1,29 +1,37 @@
-//! PDF file upload route.
-
 use std::sync::Arc;
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{Multipart, State, multipart::MultipartError},
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
-use axum_extra::extract::Multipart;
-use axum_extra::extract::multipart::MultipartError;
 use pdf_translator_core::PdfDocument;
 use tracing::{Instrument, error, info};
 
 use crate::UPLOAD_BODY_LIMIT;
-use crate::helpers::{ResultExt, RouteResult};
+use crate::helpers::{ResultExt, RouteResult, spawn_blocking_traced};
 use crate::state::{AppState, CreateSessionError};
 
-/// Replace control characters so untrusted filenames cannot inject log lines
-/// or ANSI escape sequences into tracing output.
+const MAX_MULTIPART_FIELDS: usize = 16;
+const MAX_FILENAME_BYTES: usize = 255;
+
 pub fn sanitize_for_log(value: &str) -> String {
     value
         .chars()
         .map(|c| if c.is_control() { '_' } else { c })
         .collect()
+}
+
+fn truncate_filename(value: &str) -> String {
+    if value.len() <= MAX_FILENAME_BYTES {
+        return value.to_string();
+    }
+    let mut end = MAX_FILENAME_BYTES;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
 }
 
 fn public_multipart_error(error: &MultipartError) -> (StatusCode, String) {
@@ -37,6 +45,24 @@ fn public_multipart_error(error: &MultipartError) -> (StatusCode, String) {
     (status, message.to_string())
 }
 
+fn map_create_session_error(error: &CreateSessionError) -> (StatusCode, String) {
+    error!("Failed to create session: {error}");
+    match error {
+        CreateSessionError::SessionLimit => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many active sessions".to_string(),
+        ),
+        CreateSessionError::StorageLimit => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "PDF storage limit exceeded".to_string(),
+        ),
+        CreateSessionError::PageStore(_) | CreateSessionError::ShuttingDown => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to create session".to_string(),
+        ),
+    }
+}
+
 pub async fn upload_pdf(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -44,6 +70,19 @@ pub async fn upload_pdf(
 ) -> RouteResult<Response> {
     let span = tracing::info_span!("upload_pdf");
     async move {
+        let _upload_permit = state.upload_semaphore().acquire().await.map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Server is shutting down".to_string(),
+            )
+        })?;
+
+        // Reserve a session slot before reading up to 64 MiB from the client.
+        let slot = state
+            .try_acquire_session_slot()
+            .map_err(|error| map_create_session_error(&error))?;
+
+        let mut field_count = 0usize;
         loop {
             let Some(field) = multipart
                 .next_field()
@@ -52,8 +91,15 @@ pub async fn upload_pdf(
             else {
                 break;
             };
+            field_count += 1;
+            if field_count > MAX_MULTIPART_FIELDS {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Too many multipart fields".to_string(),
+                ));
+            }
             if field.name() == Some("file") {
-                let filename = field.file_name().unwrap_or("document.pdf").to_string();
+                let filename = truncate_filename(field.file_name().unwrap_or("document.pdf"));
 
                 let data = field
                     .bytes()
@@ -66,8 +112,13 @@ pub async fn upload_pdf(
                     ));
                 }
 
-                let data = data.to_vec();
-                let doc = tokio::task::spawn_blocking(move || PdfDocument::from_bytes(data))
+                // Reserve source byte budget before spawning PDF parsing.
+                let source_reservation = state
+                    .try_reserve_source_bytes(data.len())
+                    .map_err(|error| map_create_session_error(&error))?;
+
+                let data = Vec::from(data);
+                let doc = spawn_blocking_traced(move || PdfDocument::from_bytes(data))
                     .await
                     .map_err(|error| {
                         error!("PDF parsing task panicked: {error}");
@@ -82,27 +133,15 @@ pub async fn upload_pdf(
                     })?;
 
                 let page_count = doc.page_count();
-                let session_id =
-                    state
-                        .create_session(doc, filename.clone())
-                        .await
-                        .map_err(|error| {
-                            error!("Failed to create session: {error}");
-                            match error {
-                                CreateSessionError::SessionLimit => (
-                                    StatusCode::TOO_MANY_REQUESTS,
-                                    "Too many active sessions".to_string(),
-                                ),
-                                CreateSessionError::StorageLimit => (
-                                    StatusCode::PAYLOAD_TOO_LARGE,
-                                    "PDF storage limit exceeded".to_string(),
-                                ),
-                                CreateSessionError::PageStore(_) => (
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "Failed to create session".to_string(),
-                                ),
-                            }
-                        })?;
+                let session_id = state
+                    .create_session_with_reservations(
+                        doc,
+                        filename.clone(),
+                        slot,
+                        source_reservation,
+                    )
+                    .await
+                    .map_err(|error| map_create_session_error(&error))?;
 
                 info!(
                     "Created session {} for {} ({} pages)",

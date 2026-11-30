@@ -23,8 +23,8 @@ Inspired by [pdf-translator-for-human](https://github.com/davideuler/pdf-transla
 - **Web Interface**: Side-by-side view of original and translated pages, translate on demand
 - **CLI Tool**: Batch translate entire documents with bounded page concurrency (`--concurrency`, default `4`, clamped to `1..=16`)
 - **OpenAI-compatible APIs**: Works with llama.cpp, DeepSeek, OpenAI, etc.
-- **Pure-Rust PDF backend**: Uses `hayro 0.9` (`hayro`, `hayro-interpret`, `hayro-syntax`) and `lopdf` with single-parse `Arc<Pdf>` rendering and structured text extraction — no C PDF library or embedded JavaScript runtime
-- **Output languages**: Latin-script targets, Greek, Russian, Ukrainian, Bulgarian, Arabic, Persian, Urdu, and Hebrew, with mixed RTL/LTR layout and TrueType font subsetting for compact PDFs
+- **Pure-Rust stack**: Uses `hayro 0.9` (`hayro`, `hayro-interpret`, `hayro-syntax`), a pure-Rust `hayro-syntax` + `flate2` PDF extractor/writer (zero `lopdf`, zero git dependencies), `rustls-tls`, and `image-webp` with single-parse `Arc<Pdf>` rendering, structured text extraction, and lock-free Tokio actors — no C PDF library, OpenSSL, or `libwebp` system dependencies
+- **Output languages**: Latin-script targets, Greek, Russian, Ukrainian, Bulgarian, Arabic, Persian, Urdu, and Hebrew, with mixed RTL/LTR layout, TrueType font subsetting, and document-level subset merging when combining pages for compact PDFs
 
 ## Usage
 
@@ -60,7 +60,7 @@ nix run github:carjorvaz/pdf-translator-rs#cli -- input.pdf --pages 1-10 --concu
 
 ### From source
 
-With Rust installed (plus `pkg-config` and OpenSSL on Linux, and a C compiler for `pdf-translator-web`'s WebP encoder — no C PDF library is required), use the binaries' actual names:
+With Rust installed (no OpenSSL, `pkg-config`, `libwebp`, or C PDF library is required), use the binaries' actual names:
 
 ```bash
 cargo run --bin pdf-translator-web
@@ -94,8 +94,7 @@ quality changes after switching an Ollama model, retry with `--no-cache`.
 
 ### Cloud APIs
 
-Both binaries load an ignored `.env` file when present and otherwise read the
-process environment. For a cloud provider, enter the key at runtime so it is
+Both binaries perform a bounded, read-only lookup of an ignored `.env` file when present (without mutating the process environment) and prefer existing process environment variables. For a cloud provider, enter the key at runtime so it is
 not written to this repository, then export all OpenAI-compatible settings:
 
 ```bash
@@ -131,9 +130,7 @@ or its corresponding environment variable is absent, the loaded configuration
 value is preserved. The web binary accepts the same file with `--config PATH`;
 its API flags and environment variables override only translator settings.
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` (and optionally `OTEL_SERVICE_NAME`) to enable
-optional zero-dependency OTLP/HTTP JSON tracing export to `/v1/traces`; when
-unset, OTLP export stays disabled with zero overhead.
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (and optionally `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_SERVICE_NAME`) to enable optional zero-dependency OTLP/HTTP JSON tracing export; when unset, OTLP export stays disabled with zero overhead.
 
 ### NixOS Module
 
@@ -194,17 +191,7 @@ identity-aware proxy with the same origin policy for multi-user deployments.
 
 ### Verification
 
-PDF parsing, rendering, and text extraction use the pure-Rust `hayro 0.9` backend
-with bundled Noto fonts, while Nix pins the Rust toolchain and Poppler
-differential test oracles (`poppler-utils`). Run `./scripts/verify`
-for the local Nix-backed verification suite (`--quick` for fast edit loops,
-`--bench` or `--bench-json` to include the pipeline benchmark), `nix flake check`
-for a full Nix sandbox build and check, or `./scripts/visual-regression` for the
-focused translation-overlay harness. See [AGENTS.md](AGENTS.md) for visual
-invariants and verification rules before changing PDF geometry; intentional
-golden updates use `./scripts/visual-regression --update` and require review of
-the PNG and JSON diffs. For the recovered La Fontaine fable regression, use the
-opt-in script (not run by `nix flake check`):
+PDF parsing, rendering, image encoding (`png`/`image-webp`), TLS (`rustls-tls`), and lock-free Tokio actors are implemented in Rust with bundled Noto fonts, while Nix pins the Rust toolchain and Poppler differential test oracles (`poppler-utils`). Run `./scripts/verify` for the local Nix-backed verification suite (static hard-rule gates, `fmt`, `clippy`, `doc`, `test`, flake checks; `--quick` for fast edit loops, `--bench` or `--bench-json` to include the pipeline benchmark), `nix flake check` for a full Nix sandbox build and check, or `./scripts/visual-regression` for the focused translation-overlay harness. See [AGENTS.md](AGENTS.md) for visual invariants and verification rules before changing PDF geometry; intentional golden updates use `./scripts/visual-regression --update` and require review of the PNG and JSON diffs. For the recovered La Fontaine fable regression, use the opt-in script (not run by `nix flake check`):
 
 ```bash
 ./scripts/fable-regression /tmp/fable-overlay.pdf
@@ -292,7 +279,7 @@ The web UI uses [HTMX](https://htmx.org/) following hypermedia/HATEOAS principle
 
 ## Bundled Assets
 
-PDF rendering uses four local, build-time assets: [Noto Serif](https://fonts.google.com/noto/specimen/Noto+Serif) (Latin, Greek, Cyrillic), [Noto Naskh Arabic](https://fonts.google.com/noto/specimen/Noto+Naskh+Arabic) (Arabic, Persian, Urdu), [Noto Sans Hebrew](https://fonts.google.com/noto/specimen/Noto+Sans+Hebrew), and [Noto Sans Symbols 2](https://fonts.google.com/noto/specimen/Noto+Sans+Symbols+2). The latter two add about 668 KB to the binary; a PDF embeds and compresses only faces actually used on that page, subsets TrueType font programs to used glyphs when `OS/2 fsType` permissions allow (falling back to full embedding otherwise), and deduplicates identical font streams when pages are combined. All four are licensed under the [SIL Open Font License 1.1](crates/pdf-translator-core/assets/OFL.txt); Noto Naskh Arabic also carries its upstream [OFL copy](crates/pdf-translator-core/assets/NotoNaskhArabic-OFL.txt). Exact upstream paths, retrieval date, and SHA-256 hashes are recorded in the [Arabic](crates/pdf-translator-core/assets/NotoNaskhArabic-SOURCE.txt), [Hebrew](crates/pdf-translator-core/assets/NotoSansHebrew-SOURCE.txt), and [Symbols 2](crates/pdf-translator-core/assets/NotoSansSymbols2-SOURCE.txt) provenance files.
+PDF rendering uses four local, build-time assets: [Noto Serif](https://fonts.google.com/noto/specimen/Noto+Serif) (Latin, Greek, Cyrillic), [Noto Naskh Arabic](https://fonts.google.com/noto/specimen/Noto+Naskh+Arabic) (Arabic, Persian, Urdu), [Noto Sans Hebrew](https://fonts.google.com/noto/specimen/Noto+Sans+Hebrew), and [Noto Sans Symbols 2](https://fonts.google.com/noto/specimen/Noto+Sans+Symbols+2). The latter two add about 668 KB to the binary; a PDF embeds and compresses only faces actually used on that page, subsets TrueType font programs to used glyphs when `OS/2 fsType` permissions allow (falling back to full embedding otherwise), merges per-page TrueType subsets into a single shared font per family when pages are combined, and deduplicates identical font streams. All four are licensed under the [SIL Open Font License 1.1](crates/pdf-translator-core/assets/OFL.txt); Noto Naskh Arabic also carries its upstream [OFL copy](crates/pdf-translator-core/assets/NotoNaskhArabic-OFL.txt). Exact upstream paths, retrieval date, and SHA-256 hashes are recorded in the [Arabic](crates/pdf-translator-core/assets/NotoNaskhArabic-SOURCE.txt), [Hebrew](crates/pdf-translator-core/assets/NotoSansHebrew-SOURCE.txt), and [Symbols 2](crates/pdf-translator-core/assets/NotoSansSymbols2-SOURCE.txt) provenance files.
 
 ## License
 

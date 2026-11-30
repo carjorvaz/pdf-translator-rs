@@ -16,8 +16,6 @@ pub enum TextAlignment {
     Right,
 }
 
-/// Backward-compatible line structure tag; prefer [`LineStructure`] for new
-/// code so semantic line regions are carried directly in the enum variant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SourceLineStructure {
     #[default]
@@ -25,8 +23,6 @@ pub enum SourceLineStructure {
     Semantic,
 }
 
-/// Typed representation of whether extracted line regions represent visual
-/// prose wraps or deliberate semantic lines (verse/lists) with validated rects.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LineStructure {
     Visual,
@@ -180,19 +176,15 @@ pub(super) fn group_semantic_geometries(
         .collect()
 }
 
+const MIN_EXTRACTED_BLOCK_BYTES: usize = 3;
+
 pub struct TextExtractor<'a> {
     pub doc: &'a PdfDocument,
-    dehyphenate: bool,
-    min_length: usize,
 }
 
 impl<'a> TextExtractor<'a> {
     pub const fn new(doc: &'a PdfDocument) -> Self {
-        Self {
-            doc,
-            dehyphenate: true,
-            min_length: 0,
-        }
+        Self { doc }
     }
 
     pub fn extract_page_blocks(&self, page: PageIndex) -> Result<Vec<TextBlock>> {
@@ -202,6 +194,8 @@ impl<'a> TextExtractor<'a> {
             "extract_blocks",
             page = page_num,
             blocks = tracing::field::Empty,
+            glyph_count = tracing::field::Empty,
+            semantic_spans = tracing::field::Empty,
             duration_ms = tracing::field::Empty,
         );
         let _guard = span.enter();
@@ -210,12 +204,7 @@ impl<'a> TextExtractor<'a> {
         let hayro_page = self.doc.hayro_page(page_index)?;
         let extracted = extract_structured_page(hayro_page);
         let page_bbox = extracted.page_bbox;
-
-        let min_len = if self.min_length > 0 {
-            self.min_length
-        } else {
-            3
-        };
+        let glyph_count = extracted.glyph_count;
 
         let mut blocks = Vec::with_capacity(extracted.blocks.len());
         for raw_block in extracted.blocks {
@@ -228,8 +217,8 @@ impl<'a> TextExtractor<'a> {
                 raw_block.lines.iter().map(|line| line.bbox).collect();
 
             // Keep newline breaks until page-level verse group promotion runs.
-            let extracted_text = Self::join_extracted_lines(&line_texts, true, self.dehyphenate);
-            if extracted_text.is_empty() || extracted_text.len() < min_len {
+            let extracted_text = Self::join_extracted_lines(&line_texts, true);
+            if extracted_text.len() < MIN_EXTRACTED_BLOCK_BYTES {
                 continue;
             }
 
@@ -260,12 +249,12 @@ impl<'a> TextExtractor<'a> {
         Self::classify_semantic_block_groups(&mut blocks);
         for block in &mut blocks {
             if block.line_structure == SourceLineStructure::Visual && block.text.contains('\n') {
-                block.text =
-                    Self::join_extracted_line_slices(block.text.lines(), false, self.dehyphenate);
+                block.text = Self::join_extracted_line_slices(block.text.lines(), false);
             }
         }
 
         let semantic = extracted.semantic_spans;
+        let semantic_count = semantic.len();
         if !semantic.is_empty() {
             blocks.retain(|block| {
                 !semantic.iter().any(|replacement| {
@@ -286,11 +275,13 @@ impl<'a> TextExtractor<'a> {
         }
 
         span.record("blocks", blocks.len());
+        span.record("glyph_count", glyph_count);
+        span.record("semantic_spans", semantic_count);
         span.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
         Ok(blocks)
     }
 
-    fn join_extracted_lines(lines: &[String], preserve_breaks: bool, dehyphenate: bool) -> String {
+    fn join_extracted_lines(lines: &[String], preserve_breaks: bool) -> String {
         let separator = if preserve_breaks { '\n' } else { ' ' };
         let capacity = lines
             .iter()
@@ -299,7 +290,7 @@ impl<'a> TextExtractor<'a> {
             .saturating_add(lines.len().saturating_sub(1));
         let mut text = String::with_capacity(capacity);
         for line in lines {
-            Self::push_extracted_line(&mut text, line, separator, dehyphenate);
+            Self::push_extracted_line(&mut text, line, separator);
         }
         text
     }
@@ -307,19 +298,18 @@ impl<'a> TextExtractor<'a> {
     fn join_extracted_line_slices<'b>(
         lines: impl Iterator<Item = &'b str>,
         preserve_breaks: bool,
-        dehyphenate: bool,
     ) -> String {
         let separator = if preserve_breaks { '\n' } else { ' ' };
         let mut text = String::new();
         for line in lines {
-            Self::push_extracted_line(&mut text, line, separator, dehyphenate);
+            Self::push_extracted_line(&mut text, line, separator);
         }
         text
     }
 
-    fn push_extracted_line(text: &mut String, line: &str, separator: char, dehyphenate: bool) {
+    fn push_extracted_line(text: &mut String, line: &str, separator: char) {
         if !text.is_empty() {
-            if dehyphenate && Self::is_hyphenation_break(text, line) {
+            if Self::is_hyphenation_break(text, line) {
                 text.pop();
             } else {
                 text.push(separator);
