@@ -451,7 +451,10 @@ impl<'a> TextExtractor<'a> {
                 for &line in &block.line_bboxes {
                     let rect = ValidRect::from_bbox(line)?;
                     max_line_height = max_line_height.max(rect.height());
-                    union_rect = Some(union_rect.map_or(rect, |existing| existing.union(rect)));
+                    union_rect = Some(match union_rect {
+                        Some(existing) => existing.try_union(rect)?,
+                        None => rect,
+                    });
                 }
                 Some(SemanticGroupCandidate {
                     id: index,

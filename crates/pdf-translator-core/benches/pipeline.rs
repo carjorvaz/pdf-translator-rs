@@ -80,6 +80,19 @@ struct MultiPageMetric {
 }
 
 #[derive(Serialize)]
+struct Scale100PageMetric {
+    source_bytes: usize,
+    parse_ms: f64,
+    from_doc_per_page_ms: f64,
+    vs_20page_from_doc_ratio: f64,
+    combine_ms: f64,
+    combine_p50_ms: f64,
+    sum_page_bytes: usize,
+    combined_bytes: usize,
+    subset_compression_ratio: f64,
+}
+
+#[derive(Serialize)]
 struct RenderMetric {
     png_ms: f64,
     png_p50_ms: f64,
@@ -136,6 +149,7 @@ struct BenchmarkReport {
     cjk_overlay: CjkOverlayMetric,
     semantic_verse_overlay: OverlayMetric,
     pdf_20page: MultiPageMetric,
+    pdf_100page: Scale100PageMetric,
     render_2x: RenderMetric,
     pdf_parse: ParseMetric,
     stext_extract: StextMetric,
@@ -558,6 +572,70 @@ fn main() {
         combined_bytes: combined.len(),
     };
 
+    let pdf_100_bytes = build_synthetic_multipage_pdf(100, 12_288);
+    let parse_100_start = Instant::now();
+    let doc_100 = PdfDocument::from_bytes(pdf_100_bytes.clone()).expect("parse 100-page PDF");
+    let parse_100_ms = parse_100_start.elapsed().as_secs_f64() * 1_000.0;
+    let vocab_100 = [
+        "quasar", "zephyr", "fjord", "glyph", "sphinx", "quartz", "vortex", "jigsaw", "waltz",
+        "oxygen",
+    ];
+    let overlays_100: Vec<Vec<TranslationOverlay>> = (0..100_usize)
+        .map(|page| {
+            let tag = vocab_100[page % vocab_100.len()];
+            vec![TranslationOverlay {
+                bbox: BoundingBox::new(50.0, 50.0, 500.0, 90.0),
+                translated: format!(
+                    "Translated heading page {} ({tag}) for scaling benchmark.",
+                    page + 1
+                ),
+                font_size: 14.0,
+                alignment: TextAlignment::Left,
+                source_line_bboxes: Vec::new(),
+                source_line_structure: SourceLineStructure::Visual,
+            }]
+        })
+        .collect();
+    let _ = latin_overlay
+        .apply_overlays_for_document(&doc_100, page0, &overlays_100[0])
+        .expect("100-page from_doc warmup");
+    let mut single_pages_100 = Vec::with_capacity(100);
+    let multi_100_start = Instant::now();
+    for (page, page_overlays) in overlays_100.iter().enumerate() {
+        let out = latin_overlay
+            .apply_overlays_for_document(
+                &doc_100,
+                PageIndex::try_from(page).expect("100-page index"),
+                page_overlays,
+            )
+            .expect("100-page from_doc overlay");
+        single_pages_100.push(out);
+    }
+    let from_doc_per_page_100_ms = multi_100_start.elapsed().as_secs_f64() * 1_000.0 / 100.0;
+    let sum_page_bytes_100: usize = single_pages_100.iter().map(Vec::len).sum();
+    let (combine_100_stats, combined_100) = measure(1, 3, || {
+        combine_pdfs(&single_pages_100).expect("combine 100 pages")
+    });
+    let pdf_100page = Scale100PageMetric {
+        source_bytes: pdf_100_bytes.len(),
+        parse_ms: parse_100_ms,
+        from_doc_per_page_ms: from_doc_per_page_100_ms,
+        vs_20page_from_doc_ratio: if per_page_from_doc_ms > 0.0 {
+            from_doc_per_page_100_ms / per_page_from_doc_ms
+        } else {
+            0.0
+        },
+        combine_ms: combine_100_stats.avg_ms,
+        combine_p50_ms: combine_100_stats.p50_ms,
+        sum_page_bytes: sum_page_bytes_100,
+        combined_bytes: combined_100.len(),
+        subset_compression_ratio: if combined_100.is_empty() {
+            0.0
+        } else {
+            sum_page_bytes_100 as f64 / combined_100.len() as f64
+        },
+    };
+
     let render_doc = PdfDocument::from_bytes(latin_out).expect("open latin pdf");
     let (png_stats, png_bytes) = measure(2, 7, || {
         render_page(&render_doc, page0, 2.0).expect("render png")
@@ -666,6 +744,7 @@ fn main() {
         cjk_overlay,
         semantic_verse_overlay,
         pdf_20page,
+        pdf_100page,
         render_2x,
         pdf_parse,
         stext_extract,
@@ -717,6 +796,17 @@ fn main() {
             report.pdf_20page.sum_single_pages_bytes,
             report.pdf_20page.combine_ms,
             report.pdf_20page.combined_bytes
+        );
+        println!(
+            "bench_100page_pdf: source_bytes={} parse_ms={:.2} from_doc_per_page_ms={:.2} vs_20page_ratio={:.2}x combine_ms={:.2} sum_page_bytes={} combined_bytes={} compression={:.2}x",
+            report.pdf_100page.source_bytes,
+            report.pdf_100page.parse_ms,
+            report.pdf_100page.from_doc_per_page_ms,
+            report.pdf_100page.vs_20page_from_doc_ratio,
+            report.pdf_100page.combine_ms,
+            report.pdf_100page.sum_page_bytes,
+            report.pdf_100page.combined_bytes,
+            report.pdf_100page.subset_compression_ratio
         );
         println!(
             "bench_render_2x: png_ms={:.2} png_bytes={} webp_ms={:.2} webp_bytes={}",

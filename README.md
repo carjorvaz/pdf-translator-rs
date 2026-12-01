@@ -22,7 +22,7 @@ Inspired by [pdf-translator-for-human](https://github.com/davideuler/pdf-transla
 
 - **Web Interface**: Side-by-side view of original and translated pages, translate on demand
 - **CLI Tool**: Batch translate entire documents with bounded page concurrency (`--concurrency`, default `4`, clamped to `1..=16`)
-- **OpenAI-compatible APIs**: Works with llama.cpp, DeepSeek, OpenAI, etc.
+- **OpenAI-compatible APIs**: Works with llama.cpp, DeepSeek, OpenAI, etc., with page-level batched JSON translation (deduplicating repeated uncached blocks per page into bounded chunks of up to 16 blocks / 8,000 chars while reusing the Layer-1 per-block cache, with automatic single-block fallback if a model returns malformed or truncated batch output)
 - **Pure-Rust stack**: Uses `hayro 0.9` (`hayro`, `hayro-interpret`, `hayro-syntax`), a pure-Rust `hayro-syntax` + `flate2` PDF extractor/writer (zero `lopdf`, zero git dependencies), `rustls-tls`, and `image-webp` with single-parse `Arc<Pdf>` rendering, structured text extraction, and lock-free Tokio actors — no C PDF library, OpenSSL, or `libwebp` system dependencies
 - **Output languages**: Latin-script targets, Greek, Russian, Ukrainian, Bulgarian, Arabic, Persian, Urdu, and Hebrew, with mixed RTL/LTR layout, TrueType font subsetting, and document-level subset merging when combining pages for compact PDFs
 
@@ -83,9 +83,10 @@ cargo build --release --bin pdf-translate
 ```
 
 Translations are cached in two layers: a Layer-1 per-block translation cache
-(reused across text-color/font tweaks and partial-page retries) and a Layer-2
-rendered-page cache. Add `--no-cache` when troubleshooting a changed endpoint,
-model, prompt, or translation result to bypass both layers.
+(checked and populated per block by batched page requests, and reused across
+text-color/font tweaks and partial-page retries) and a Layer-2 rendered-page
+cache. Add `--no-cache` when troubleshooting a changed endpoint, model, prompt,
+or translation result to bypass both layers.
 
 Ollama only supplies the translation text; PDF script support is handled by
 this project. Arabic output therefore requires a model that reliably returns
@@ -191,19 +192,20 @@ identity-aware proxy with the same origin policy for multi-user deployments.
 
 ### Verification
 
-PDF parsing, rendering, image encoding (`png`/`image-webp`), TLS (`rustls-tls`), and lock-free Tokio actors are implemented in Rust with bundled Noto fonts, while Nix pins the Rust toolchain and Poppler differential test oracles (`poppler-utils`). Run `./scripts/verify` for the local Nix-backed verification suite (static hard-rule gates, `fmt`, `clippy`, `doc`, `test`, flake checks; `--quick` for fast edit loops, `--bench` or `--bench-json` to include the pipeline benchmark), `nix flake check` for a full Nix sandbox build and check, or `./scripts/visual-regression` for the focused translation-overlay harness. See [AGENTS.md](AGENTS.md) for visual invariants and verification rules before changing PDF geometry; intentional golden updates use `./scripts/visual-regression --update` and require review of the PNG and JSON diffs. For the recovered La Fontaine fable regression, use the opt-in script (not run by `nix flake check`):
+PDF parsing, rendering, image encoding (`png`/`image-webp`), TLS (`rustls-tls`), and lock-free Tokio actors are implemented in Rust with bundled Noto fonts, while Nix pins the Rust toolchain and Poppler differential test oracles (`poppler-utils`). Run `./scripts/verify` for the local Nix-backed verification suite (static hard-rule and `Cargo.lock` crates.io/checksum provenance gates, `fmt`, `clippy`, `doc`, `test` including deterministic simulation and formal-invariant proofs in `dst_formal_invariants.rs`, and flake checks; `--quick` for fast edit loops, `--bench` or `--bench-json` to include the pipeline benchmark), `nix flake check` for a full Nix sandbox build and check, or `./scripts/visual-regression` for the focused translation-overlay harness. See [AGENTS.md](AGENTS.md) for visual invariants and verification rules before changing PDF geometry; intentional golden updates use `./scripts/visual-regression --update` and require review of the PNG and JSON diffs. For the recovered La Fontaine fable regression, use the opt-in script (not run by `nix flake check`):
 
 ```bash
 ./scripts/fable-regression /tmp/fable-overlay.pdf
 ```
 
-It caches and verifies the 1855 Internet Archive scan before exercising page index
-40 (display page 41) through the focused debug example. The example extracts and
-matches all ten visible French stanza lines, then overlays deterministic English
-counterparts through the production path: grouped 10-line verse anchoring,
-`100 Tz` text-state isolation, bounded ink-aware parchment covers with
-all-covers-first collision adjustment, and TrueType font subsetting. The PDF is
-not committed; pass a second argument to choose a cache path. Source:
+It caches and verifies the 1855 Internet Archive scan by byte size and SHA-256
+before exercising page index 40 (display page 41) through the focused debug
+example. The example extracts and matches all ten visible French stanza lines,
+then overlays deterministic English counterparts through the production path:
+grouped 10-line verse anchoring, `100 Tz` text-state isolation, bounded
+ink-aware parchment covers with all-covers-first collision adjustment, and
+TrueType font subsetting. The PDF is not committed; pass a second argument to
+choose a cache path. Source:
 [Internet Archive](https://archive.org/details/fablesdelfontain00lfonrich).
 
 

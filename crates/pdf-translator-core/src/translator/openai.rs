@@ -1,10 +1,14 @@
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument, debug, error, info_span, warn};
 
-use super::traits::{TranslateFuture, Translator, TranslatorInfo};
+use super::traits::{
+    BatchTranslationItem, TranslateBatchFuture, TranslateFuture, Translator, TranslatorInfo,
+};
 use crate::config::{
     ApiKey, Lang, MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, SourceLang, TranslatorCacheIdentity,
 };
@@ -12,12 +16,40 @@ use crate::error::{Error, Result};
 
 pub const DEFAULT_RETRY_COUNT: u32 = 3;
 pub const DEFAULT_RETRY_DELAY_MS: u64 = 1000;
+pub const MAX_BATCH_BLOCKS: usize = 16;
+pub const MAX_BATCH_INPUT_CHARS: usize = 8_000;
 
+const MAX_BATCH_FALLBACK_CONCURRENCY: usize = 4;
 const MAX_SUCCESS_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_RETRY_AFTER_SECONDS: u64 = 300;
 const DEFAULT_RATE_LIMIT_DELAY_SECONDS: u64 = 5;
 const MAX_URL_BYTES: usize = 2_048;
+
+pub fn partition_batch_ranges<T>(items: &[T], char_len: impl Fn(&T) -> usize) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut current_chars = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        let len = char_len(item);
+        let current_count = idx - start;
+        if current_count > 0
+            && (current_count >= MAX_BATCH_BLOCKS
+                || current_chars.saturating_add(len) > MAX_BATCH_INPUT_CHARS)
+        {
+            ranges.push(start..idx);
+            start = idx;
+            current_chars = 0;
+        }
+        current_chars = current_chars.saturating_add(len);
+    }
+
+    if start < items.len() {
+        ranges.push(start..items.len());
+    }
+    ranges
+}
 
 pub fn validate_http_url(raw: &str, field: &str) -> Result<reqwest::Url> {
     let trimmed = raw.trim();
@@ -176,8 +208,62 @@ struct ResponseMessage {
     content: String,
 }
 
-struct RetryOutcome {
-    result: Result<String>,
+#[derive(Debug, Serialize)]
+struct BatchPromptPayload<'a> {
+    items: Vec<BatchPromptItem<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct BatchPromptItem<'a> {
+    id: usize,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lines: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchTranslationResponse {
+    translations: Vec<BatchTranslationEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchTranslationEntry {
+    id: usize,
+    text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchParseFailure {
+    Truncated,
+    MalformedJson,
+    CountMismatch,
+    OutOfRangeId,
+    DuplicateId,
+    MissingId,
+    EmptyTranslation,
+}
+
+impl BatchParseFailure {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Truncated => "truncated",
+            Self::MalformedJson => "malformed_json",
+            Self::CountMismatch => "count_mismatch",
+            Self::OutOfRangeId => "out_of_range_id",
+            Self::DuplicateId => "duplicate_id",
+            Self::MissingId => "missing_id",
+            Self::EmptyTranslation => "empty_translation",
+        }
+    }
+}
+
+enum BatchCompletion {
+    Content(String),
+    Truncated,
+}
+
+struct RetryOutcome<T> {
+    result: Result<T>,
     attempts: u32,
     last_http_status: Option<u16>,
 }
@@ -196,6 +282,80 @@ fn strip_matching_quotes(s: &str) -> &str {
     } else {
         s
     }
+}
+
+fn strip_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let Some((header, rest)) = after_open.split_once('\n') else {
+        return trimmed;
+    };
+    let lang = header.trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("json") {
+        return trimmed;
+    }
+    rest.trim_end()
+        .strip_suffix("```")
+        .map_or(trimmed, str::trim)
+}
+
+fn parse_batch_response(
+    raw: &str,
+    expected_count: usize,
+) -> std::result::Result<Vec<String>, BatchParseFailure> {
+    let cleaned = strip_code_fence(raw);
+    let parsed: BatchTranslationResponse =
+        serde_json::from_str(cleaned).map_err(|_| BatchParseFailure::MalformedJson)?;
+
+    if parsed.translations.len() != expected_count {
+        return Err(BatchParseFailure::CountMismatch);
+    }
+
+    let mut slots: Vec<Option<String>> = vec![None; expected_count];
+    for entry in parsed.translations {
+        let Some(slot) = slots.get_mut(entry.id) else {
+            return Err(BatchParseFailure::OutOfRangeId);
+        };
+        if slot.is_some() {
+            return Err(BatchParseFailure::DuplicateId);
+        }
+        let trimmed = entry.text.trim();
+        if trimmed.is_empty() {
+            return Err(BatchParseFailure::EmptyTranslation);
+        }
+        *slot = Some(trimmed.to_owned());
+    }
+
+    let mut ordered = Vec::with_capacity(expected_count);
+    for slot in slots {
+        let Some(text) = slot else {
+            return Err(BatchParseFailure::MissingId);
+        };
+        ordered.push(text);
+    }
+    Ok(ordered)
+}
+
+fn reassemble_active_items(
+    items: &[BatchTranslationItem<'_>],
+    active_indices: &[usize],
+    translated_active: Vec<String>,
+) -> Result<Vec<String>> {
+    if active_indices.len() != translated_active.len() {
+        return Err(Error::TranslationInvalidResponse(
+            "batch translation count did not match active inputs".to_string(),
+        ));
+    }
+    let mut out: Vec<String> = items.iter().map(|item| item.text.to_string()).collect();
+    for (&idx, text) in active_indices.iter().zip(translated_active) {
+        let slot = out.get_mut(idx).ok_or_else(|| {
+            Error::TranslationInvalidResponse("batch translation index out of bounds".to_string())
+        })?;
+        *slot = text;
+    }
+    Ok(out)
 }
 
 async fn read_error_body(mut response: reqwest::Response) -> String {
@@ -224,15 +384,19 @@ fn is_missing_api_key(status: reqwest::StatusCode, body: &str) -> bool {
     status.as_u16() == 403 && body.to_ascii_lowercase().contains("api key")
 }
 
-fn parse_completion(body: &[u8]) -> Result<String> {
+fn parse_first_choice(body: &[u8]) -> Result<Choice> {
     let response: ChatResponse = serde_json::from_slice(body).map_err(|_| {
         Error::TranslationInvalidResponse("translation API returned malformed JSON".to_string())
     })?;
-    let choice = response.choices.first().ok_or_else(|| {
+    response.choices.into_iter().next().ok_or_else(|| {
         Error::TranslationInvalidResponse(
             "translation API response contained no choices".to_string(),
         )
-    })?;
+    })
+}
+
+fn parse_single_completion(body: &[u8]) -> Result<String> {
+    let choice = parse_first_choice(body)?;
     match choice.finish_reason.as_deref() {
         Some("stop") => {}
         Some("length") => {
@@ -259,6 +423,20 @@ fn parse_completion(body: &[u8]) -> Result<String> {
         ));
     }
     Ok(translated.to_string())
+}
+
+fn parse_batch_completion(body: &[u8]) -> Result<BatchCompletion> {
+    let choice = parse_first_choice(body)?;
+    match choice.finish_reason.as_deref() {
+        Some("stop") => Ok(BatchCompletion::Content(choice.message.content)),
+        Some("length") => Ok(BatchCompletion::Truncated),
+        Some("content_filter") => Err(Error::TranslationInvalidResponse(
+            "translation API response was content-filtered".to_string(),
+        )),
+        _ => Err(Error::TranslationInvalidResponse(
+            "translation API response was incomplete".to_string(),
+        )),
+    }
 }
 
 impl OpenAiTranslator {
@@ -452,9 +630,54 @@ impl OpenAiTranslator {
         )
     }
 
-    async fn request_with_retry(&self, text: &str, source: &Lang, target: &Lang) -> RetryOutcome {
+    pub fn create_batch_prompt(
+        items: &[BatchTranslationItem<'_>],
+        source: &Lang,
+        target: &Lang,
+    ) -> Result<String> {
+        let source_hint = match SourceLang::from_lang(source) {
+            SourceLang::Auto => String::new(),
+            SourceLang::Explicit(lang) => format!(" from {}", language_name(&lang)),
+        };
+        let has_line_hints = items
+            .iter()
+            .any(|item| item.expected_line_count.is_some() || item.text.contains('\n'));
+        let line_hint = if has_line_hints {
+            " Preserve every existing newline; when an item includes \"lines\": N, output exactly N newline-separated lines."
+        } else {
+            ""
+        };
+        let payload = BatchPromptPayload {
+            items: items
+                .iter()
+                .enumerate()
+                .map(|(local_id, item)| BatchPromptItem {
+                    id: local_id,
+                    text: item.text,
+                    lines: item.expected_line_count.filter(|&count| count > 0),
+                })
+                .collect(),
+        };
+        let serialized = serde_json::to_string(&payload).map_err(|err| {
+            Error::TranslationRequest(format!("failed to serialize batch prompt: {err}"))
+        })?;
+        Ok(format!(
+            "Translate each item{} into {}.{} Return ONLY a JSON object of the form \
+             {{\"translations\":[{{\"id\":0,\"text\":\"...\"}}]}} with every input id preserved \
+             and no extra commentary.\n\nInput JSON:\n{}",
+            source_hint,
+            language_name(target),
+            line_hint,
+            serialized,
+        ))
+    }
+
+    async fn request_chat_with_retry<T: Send>(
+        &self,
+        prompt: String,
+        parse: fn(&[u8]) -> Result<T>,
+    ) -> RetryOutcome<T> {
         let url = self.api_base.chat_completions_url().clone();
-        let prompt = Self::create_prompt(text, source, target);
         let request = ChatRequest {
             model: self.model.clone(),
             messages: vec![Message {
@@ -503,15 +726,17 @@ impl OpenAiTranslator {
                         tracing::Span::current().record("http_status", u64::from(code));
                         if status.is_success() {
                             match Self::read_body_limited(response, MAX_SUCCESS_BODY_BYTES).await {
-                                Ok(body) => match parse_completion(&body) {
-                                    Ok(translated) => AttemptOutcome::Done(Ok(translated), Some(code)),
+                                Ok(body) => match parse(&body) {
+                                    Ok(parsed) => AttemptOutcome::Done(Ok(parsed), Some(code)),
                                     Err(err) => {
-                                        tracing::Span::current().record("error", tracing::field::display(&err));
+                                        tracing::Span::current()
+                                            .record("error", tracing::field::display(&err));
                                         AttemptOutcome::Retry(err, Some(code), None)
                                     }
                                 },
                                 Err(err) => {
-                                    tracing::Span::current().record("error", tracing::field::display(&err));
+                                    tracing::Span::current()
+                                        .record("error", tracing::field::display(&err));
                                     AttemptOutcome::Retry(err, Some(code), None)
                                 }
                             }
@@ -624,10 +849,201 @@ impl OpenAiTranslator {
             last_http_status,
         }
     }
+
+    async fn translate_items_individually(
+        &self,
+        items: &[BatchTranslationItem<'_>],
+        source: &Lang,
+        target: &Lang,
+    ) -> Result<Vec<String>> {
+        let mut results: Vec<(usize, String)> = Vec::with_capacity(items.len());
+        let mut stream = stream::iter(0..items.len())
+            .map(|slot| async move {
+                let Some(item) = items.get(slot) else {
+                    return Err(Error::TranslationInvalidResponse(
+                        "batch item index out of bounds".to_string(),
+                    ));
+                };
+                let translated = self.translate(item.text, source, target).await?;
+                Ok::<_, Error>((slot, translated))
+            })
+            .buffer_unordered(MAX_BATCH_FALLBACK_CONCURRENCY);
+        while let Some(entry) = stream.next().await {
+            results.push(entry?);
+        }
+        results.sort_unstable_by_key(|(slot, _)| *slot);
+        Ok(results.into_iter().map(|(_, text)| text).collect())
+    }
+
+    async fn translate_batch_chunk(
+        &self,
+        items: &[BatchTranslationItem<'_>],
+        source: &Lang,
+        target: &Lang,
+    ) -> Result<Vec<String>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let [single] = items {
+            let translated = self.translate(single.text, source, target).await?;
+            return Ok(vec![translated]);
+        }
+
+        let input_bytes: usize = items.iter().map(|item| item.text.len()).sum();
+        let span = info_span!(
+            "llm_translate_batch",
+            model = %self.model,
+            source = %source,
+            target = %target,
+            batch_size = items.len(),
+            input_bytes,
+            output_bytes = tracing::field::Empty,
+            attempts = tracing::field::Empty,
+            http_status = tracing::field::Empty,
+            fallback_to_single = false,
+            fallback_reason = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+            error = tracing::field::Empty,
+        );
+
+        async {
+            let started = Instant::now();
+            let source_lang = SourceLang::from_lang(source);
+            if let SourceLang::Explicit(explicit) = &source_lang
+                && explicit.as_str() == target.as_str()
+            {
+                let current = tracing::Span::current();
+                current.record("output_bytes", input_bytes);
+                current.record("attempts", 0u64);
+                current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                return Ok(items.iter().map(|item| item.text.to_string()).collect());
+            }
+
+            let active_indices: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| (!item.text.trim().is_empty()).then_some(idx))
+                .collect();
+
+            if active_indices.is_empty() {
+                let current = tracing::Span::current();
+                current.record("output_bytes", input_bytes);
+                current.record("attempts", 0u64);
+                current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                return Ok(items.iter().map(|item| item.text.to_string()).collect());
+            }
+
+            if let [only_idx] = active_indices.as_slice() {
+                let Some(item) = items.get(*only_idx) else {
+                    return Err(Error::TranslationInvalidResponse(
+                        "batch translation index out of bounds".to_string(),
+                    ));
+                };
+                match self.translate(item.text, source, target).await {
+                    Ok(translated) => {
+                        let out = reassemble_active_items(items, &active_indices, vec![translated])?;
+                        let output_bytes: usize = out.iter().map(String::len).sum();
+                        let current = tracing::Span::current();
+                        current.record("output_bytes", output_bytes);
+                        current.record("attempts", 1u64);
+                        current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                        return Ok(out);
+                    }
+                    Err(err) => {
+                        let current = tracing::Span::current();
+                        current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                        current.record("error", tracing::field::display(&err));
+                        return Err(err);
+                    }
+                }
+            }
+
+            let active_items: Vec<BatchTranslationItem<'_>> = active_indices
+                .iter()
+                .enumerate()
+                .filter_map(|(local_id, &idx)| {
+                    items.get(idx).map(|item| {
+                        BatchTranslationItem::new(local_id, item.text, item.expected_line_count)
+                    })
+                })
+                .collect();
+
+            let prompt = match Self::create_batch_prompt(&active_items, source, target) {
+                Ok(prompt) => prompt,
+                Err(err) => {
+                    let current = tracing::Span::current();
+                    current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                    current.record("error", tracing::field::display(&err));
+                    return Err(err);
+                }
+            };
+
+            let outcome = self
+                .request_chat_with_retry(prompt, parse_batch_completion)
+                .await;
+            let current = tracing::Span::current();
+            current.record("attempts", u64::from(outcome.attempts));
+            if let Some(status) = outcome.last_http_status {
+                current.record("http_status", u64::from(status));
+            }
+
+            let failure = match outcome.result {
+                Ok(BatchCompletion::Content(raw_content)) => {
+                    match parse_batch_response(&raw_content, active_items.len()) {
+                        Ok(translated_active) => {
+                            let out =
+                                reassemble_active_items(items, &active_indices, translated_active)?;
+                            let output_bytes: usize = out.iter().map(String::len).sum();
+                            current.record("output_bytes", output_bytes);
+                            current
+                                .record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                            return Ok(out);
+                        }
+                        Err(failure) => failure,
+                    }
+                }
+                Ok(BatchCompletion::Truncated) => BatchParseFailure::Truncated,
+                Err(err) => {
+                    current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                    current.record("error", tracing::field::display(&err));
+                    return Err(err);
+                }
+            };
+
+            let reason = failure.as_str();
+            current.record("fallback_to_single", true);
+            current.record("fallback_reason", reason);
+            warn!(
+                batch_size = active_items.len(),
+                fallback_reason = reason,
+                "Batch translation response failed validation; falling back to single-block requests"
+            );
+
+            match self
+                .translate_items_individually(&active_items, source, target)
+                .await
+            {
+                Ok(translated_active) => {
+                    let out = reassemble_active_items(items, &active_indices, translated_active)?;
+                    let output_bytes: usize = out.iter().map(String::len).sum();
+                    current.record("output_bytes", output_bytes);
+                    current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                    Ok(out)
+                }
+                Err(err) => {
+                    current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
+                    current.record("error", tracing::field::display(&err));
+                    Err(err)
+                }
+            }
+        }
+        .instrument(span)
+        .await
+    }
 }
 
-enum AttemptOutcome {
-    Done(Result<String>, Option<u16>),
+enum AttemptOutcome<T> {
+    Done(Result<T>, Option<u16>),
     Retry(Error, Option<u16>, Option<Duration>),
 }
 
@@ -644,6 +1060,10 @@ impl Translator for OpenAiTranslator {
             self.api_base.normalized_endpoint(),
             self.model.clone(),
         )
+    }
+
+    fn supports_batch(&self) -> bool {
+        true
     }
 
     fn translate<'a>(
@@ -685,7 +1105,10 @@ impl Translator for OpenAiTranslator {
                     return Ok(text.to_string());
                 }
 
-                let outcome = self.request_with_retry(text, source, target).await;
+                let prompt = Self::create_prompt(text, source, target);
+                let outcome = self
+                    .request_chat_with_retry(prompt, parse_single_completion)
+                    .await;
                 let current = tracing::Span::current();
                 current.record("attempts", u64::from(outcome.attempts));
                 if let Some(status) = outcome.last_http_status {
@@ -705,6 +1128,48 @@ impl Translator for OpenAiTranslator {
             }
             .instrument(span)
             .await
+        })
+    }
+
+    fn translate_batch<'a>(
+        &'a self,
+        items: &'a [BatchTranslationItem<'a>],
+        source: &'a Lang,
+        target: &'a Lang,
+    ) -> TranslateBatchFuture<'a> {
+        Box::pin(async move {
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+            if let [single] = items {
+                let translated = self.translate(single.text, source, target).await?;
+                return Ok(vec![translated]);
+            }
+
+            let ranges = partition_batch_ranges(items, |item| item.text.chars().count());
+            if ranges.len() == 1 {
+                return self.translate_batch_chunk(items, source, target).await;
+            }
+
+            let mut chunk_results: Vec<(usize, Vec<String>)> = Vec::with_capacity(ranges.len());
+            let mut stream = stream::iter(ranges.into_iter().enumerate())
+                .map(|(chunk_idx, range)| async move {
+                    let translated = self
+                        .translate_batch_chunk(&items[range], source, target)
+                        .await?;
+                    Ok::<_, Error>((chunk_idx, translated))
+                })
+                .buffer_unordered(MAX_BATCH_FALLBACK_CONCURRENCY);
+            while let Some(entry) = stream.next().await {
+                chunk_results.push(entry?);
+            }
+            chunk_results.sort_unstable_by_key(|(chunk_idx, _)| *chunk_idx);
+
+            let mut ordered = Vec::with_capacity(items.len());
+            for (_, chunk_texts) in chunk_results {
+                ordered.extend(chunk_texts);
+            }
+            Ok(ordered)
         })
     }
 }

@@ -366,7 +366,7 @@ fn dst_seeded_layout_visual_and_semantic_fuzzing() {
                     };
                     let rect = ValidRect::try_new(lx0, y0, lx0 + line_w, y1).unwrap();
                     line_rects.push(rect);
-                    block_rect = Some(block_rect.map_or(rect, |acc| acc.union(rect)));
+                    block_rect = Some(block_rect.map_or(rect, |acc| acc.try_union(rect).unwrap()));
                     text_parts.push(*rng.choose(&verse_lines));
                     cursor_y = y1 + rng.range_f32(2.0, 5.0);
                 }

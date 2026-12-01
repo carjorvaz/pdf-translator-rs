@@ -222,6 +222,7 @@ fn build_synthetic_pdf(page_texts: &[String]) -> Result<Vec<u8>> {
 #[derive(Debug, Clone)]
 struct RecordedLlmRequest {
     source_text: String,
+    raw_prompt: String,
     traceparent: Option<String>,
 }
 
@@ -351,6 +352,7 @@ async fn handle_llm_connection(
         let source_text = extract_prompt_source_text(&prompt);
         let recorded = RecordedLlmRequest {
             source_text,
+            raw_prompt: prompt,
             traceparent: headers.get("traceparent").cloned(),
         };
         requests.lock().unwrap().push(recorded.clone());
@@ -1395,6 +1397,231 @@ async fn dst_cli_otlp_e2e_collector_trace_headers_and_traceparent() -> Result<()
             "traceparent span_id {sid_hex} not in exported llm_http_attempt spans {attempt_span_ids:?}"
         );
     }
+
+    assert_no_leftover_temp_files(dir.path())?;
+    Ok(())
+}
+
+fn build_multiblock_single_page_pdf(blocks: &[&str]) -> Vec<u8> {
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+
+    let mut offsets = vec![0_usize];
+    let mut push_object = |pdf: &mut Vec<u8>, id: usize, body: &[u8]| {
+        offsets.push(pdf.len());
+        let _ = writeln!(pdf, "{id} 0 obj");
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    };
+
+    push_object(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    push_object(&mut pdf, 2, b"<< /Type /Pages /Kids [ 4 0 R ] /Count 1 >>");
+    push_object(
+        &mut pdf,
+        3,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    );
+    push_object(
+        &mut pdf,
+        4,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>",
+    );
+
+    let mut stream_data = String::new();
+    for (idx, line) in blocks.iter().enumerate() {
+        let y = 700_i64 - i64::try_from(idx).unwrap() * 90;
+        let _ = writeln!(
+            stream_data,
+            "BT /F1 14 Tf 1 0 0 1 72 {y} Tm ({}) Tj ET",
+            escape_pdf_literal(line)
+        );
+    }
+    let stream_obj = format!(
+        "<< /Length {} >>\nstream\n{}endstream",
+        stream_data.len(),
+        stream_data
+    );
+    push_object(&mut pdf, 5, stream_obj.as_bytes());
+
+    let xref_offset = pdf.len();
+    let _ = writeln!(pdf, "xref");
+    let _ = writeln!(pdf, "0 {}", offsets.len());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in &offsets[1..] {
+        let _ = writeln!(pdf, "{offset:010} 00000 n ");
+    }
+    let _ = writeln!(
+        pdf,
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF",
+        offsets.len()
+    );
+    pdf
+}
+
+#[tokio::test]
+async fn dst_cli_multiblock_page_batches_single_request_and_exports_batch_otlp_span() -> Result<()>
+{
+    type CapturedOtlpRequest = (String, HashMap<String, String>, JsonVal);
+
+    let dir = TestDir::new("cli-batch-otlp")?;
+    let input_path = dir.path().join("multiblock.pdf");
+    std::fs::write(
+        &input_path,
+        build_multiblock_single_page_pdf(&[
+            "CLI Batch Heading",
+            "CLI Batch Paragraph One",
+            "CLI Batch Paragraph Two",
+            "CLI Batch Heading",
+        ]),
+    )?;
+
+    let otlp_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let otlp_addr = otlp_listener.local_addr()?;
+    let captured: Arc<Mutex<Vec<CapturedOtlpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_loop = Arc::clone(&captured);
+    let collector_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = otlp_listener.accept().await {
+            let captured_conn = Arc::clone(&captured_loop);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Ok(Some((req_line, headers, body))) =
+                    read_http_message(&mut stream, &mut buf).await
+                {
+                    if let Some(json) = parse_json(&body) {
+                        captured_conn
+                            .lock()
+                            .unwrap()
+                            .push((req_line, headers, json));
+                    }
+                    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(resp).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let llm_server = MockOpenAiServer::start(Arc::new(|req| {
+        if let Some((_, json_part)) = req.raw_prompt.split_once("\n\nInput JSON:\n")
+            && let Some(parsed) = parse_json(json_part.trim().as_bytes())
+            && let Some(items) = parsed.get("items").and_then(JsonVal::as_array)
+        {
+            let mut entries = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let text = item.get("text").and_then(JsonVal::as_str).unwrap_or("");
+                entries.push(format!(
+                    "{{\"id\":{idx},\"text\":\"{}\"}}",
+                    json_escape(&format!("BATCH_TR[{text}]"))
+                ));
+            }
+            return MockReply::Ok {
+                delay: Duration::ZERO,
+                translated: format!("{{\"translations\":[{}]}}", entries.join(",")),
+            };
+        }
+        MockReply::Ok {
+            delay: Duration::ZERO,
+            translated: format!("SINGLE_TR[{}]", req.source_text),
+        }
+    }))
+    .await?;
+
+    let output_path = dir.path().join("multiblock-out.pdf");
+    let out = dir
+        .cli_command()
+        .env(
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            format!("http://{otlp_addr}/v1/traces"),
+        )
+        .env("OTEL_SERVICE_NAME", "pdf-translate-batch-dst")
+        .args([
+            input_path.to_str().unwrap(),
+            "-o",
+            output_path.to_str().unwrap(),
+            "--api-base",
+            llm_server.base_url(),
+            "--no-cache",
+        ])
+        .output()
+        .await?;
+    collector_task.abort();
+
+    assert!(
+        out.status.success(),
+        "CLI multi-block batch run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let llm_reqs = llm_server.requests();
+    assert_eq!(
+        llm_reqs.len(),
+        1,
+        "4-block page with 1 duplicate must issue exactly 1 batched HTTP request"
+    );
+
+    let pages = extract_page_texts(&output_path)?;
+    assert_eq!(pages.len(), 1);
+    for needle in [
+        "BATCH_TR[CLI Batch Heading]",
+        "BATCH_TR[CLI Batch Paragraph One]",
+        "BATCH_TR[CLI Batch Paragraph Two]",
+    ] {
+        assert!(
+            pages[0].contains(needle),
+            "CLI batched output missing {needle:?}: {:?}",
+            pages[0]
+        );
+    }
+
+    let mut spans_by_name: HashMap<String, Vec<JsonVal>> = HashMap::new();
+    for (_, _, payload) in captured.lock().unwrap().iter() {
+        for rs in payload
+            .get("resourceSpans")
+            .and_then(JsonVal::as_array)
+            .unwrap_or(&[])
+        {
+            for ss in rs
+                .get("scopeSpans")
+                .and_then(JsonVal::as_array)
+                .unwrap_or(&[])
+            {
+                for span in ss.get("spans").and_then(JsonVal::as_array).unwrap_or(&[]) {
+                    if let Some(name) = span.get("name").and_then(JsonVal::as_str) {
+                        spans_by_name
+                            .entry(name.to_owned())
+                            .or_default()
+                            .push(span.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let doc_trace_id = spans_by_name["translate_document"][0]
+        .get("traceId")
+        .and_then(JsonVal::as_str)
+        .expect("root traceId");
+    let blocks_span = &spans_by_name["translate_blocks"][0];
+    let batch_span = &spans_by_name["llm_translate_batch"][0];
+    let attempt_span = &spans_by_name["llm_http_attempt"][0];
+    assert_eq!(
+        batch_span.get("parentSpanId").and_then(JsonVal::as_str),
+        blocks_span.get("spanId").and_then(JsonVal::as_str)
+    );
+    assert_eq!(
+        attempt_span.get("parentSpanId").and_then(JsonVal::as_str),
+        batch_span.get("spanId").and_then(JsonVal::as_str)
+    );
+    let tp = llm_reqs[0]
+        .traceparent
+        .as_deref()
+        .expect("CLI batch request missing W3C traceparent");
+    let (tid, sid) = parse_traceparent(tp).expect("valid W3C traceparent");
+    assert_eq!(format!("{:032x}", tid.get()), doc_trace_id);
+    assert_eq!(
+        Some(format!("{:016x}", sid.get()).as_str()),
+        attempt_span.get("spanId").and_then(JsonVal::as_str)
+    );
 
     assert_no_leftover_temp_files(dir.path())?;
     Ok(())

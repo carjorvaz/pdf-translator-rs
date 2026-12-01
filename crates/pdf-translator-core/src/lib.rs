@@ -33,11 +33,13 @@ pub use telemetry::{
     current_traceparent, init_otlp_from_env, init_otlp_layer, parse_traceparent,
 };
 pub use translator::{
-    OpenAiTranslator, PooledHttpClient, TranslateFuture, Translator, ValidatedApiBase,
+    BatchTranslationItem, MAX_BATCH_BLOCKS, MAX_BATCH_INPUT_CHARS, OpenAiTranslator,
+    PooledHttpClient, TranslateBatchFuture, TranslateFuture, Translator, ValidatedApiBase,
     create_translator, create_translator_with_client, create_translator_with_pooled_client,
 };
 pub use util::clear_translation_cache;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -45,6 +47,17 @@ use futures::stream::{self, StreamExt};
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
 const MAX_CONCURRENT_BLOCK_TRANSLATIONS: usize = 4;
+
+enum BlockResolution {
+    Cached(String),
+    Pending { unique_index: usize },
+}
+
+struct UniqueBlockMiss {
+    key: BlockTranslationKey,
+    text: String,
+    expected_line_count: Option<usize>,
+}
 
 #[derive(Clone)]
 pub struct FontRegistry {
@@ -431,20 +444,23 @@ impl PdfTranslator {
         );
 
         // Preserve deterministic source block order for layout & collision while
-        // translating blocks concurrently.
-        let indexed_blocks: Vec<(usize, pdf::TextBlock)> = blocks
+        // translating unique cache misses in bounded batches.
+        let non_empty_blocks: Vec<pdf::TextBlock> = blocks
             .into_iter()
             .filter(|block| !block.text.trim().is_empty())
-            .enumerate()
             .collect();
 
-        let block_count = indexed_blocks.len();
+        let block_count = non_empty_blocks.len();
         tracing::Span::current().record("blocks", block_count);
 
         let blocks_span = info_span!(
             "translate_blocks",
             page = page_num,
             blocks = block_count,
+            cache_hits = tracing::field::Empty,
+            cache_misses = tracing::field::Empty,
+            unique_misses = tracing::field::Empty,
+            chunks = tracing::field::Empty,
             newly_translated = tracing::field::Empty,
             duration_ms = tracing::field::Empty,
             error = tracing::field::Empty,
@@ -457,80 +473,259 @@ impl PdfTranslator {
             let source_lang = self.config.source_lang.clone();
             let target_lang = self.config.target_lang.clone();
 
-            let mut translation_stream = stream::iter(indexed_blocks)
-                .map(|(index, block)| {
-                    let translator = Arc::clone(&translator);
-                    let cache = cache.clone();
-                    let source_lang = source_lang.clone();
-                    let target_lang = target_lang.clone();
-                    let block_key = BlockTranslationKey::new(
+            let block_meta: Vec<(BlockTranslationKey, Option<usize>)> = non_empty_blocks
+                .iter()
+                .map(|block| {
+                    let key = BlockTranslationKey::new(
                         &block.text,
                         &source_lang,
                         &target_lang,
                         &translator_identity,
                     );
-                    async move {
-                        if !force && let Some(cached_text) = cache.get_block(&block_key).await {
-                            return Ok::<_, Error>((index, block_key, cached_text, block, false));
-                        }
-
-                        let translated = translator
-                            .translate(&block.text, &source_lang, &target_lang)
-                            .await?;
-                        if translated.trim().is_empty() {
-                            return Err(Error::TranslationInvalidResponse(
-                                "Translator returned an empty block translation".to_string(),
-                            ));
-                        }
-                        Ok::<_, Error>((index, block_key, translated, block, true))
-                    }
+                    let expected_line_count = match block.typed_line_structure() {
+                        pdf::LineStructure::Semantic(rects) => Some(rects.len()),
+                        pdf::LineStructure::Visual => None,
+                    };
+                    (key, expected_line_count)
                 })
-                .buffer_unordered(MAX_CONCURRENT_BLOCK_TRANSLATIONS);
+                .collect();
 
-            let mut translated_overlays: Vec<(usize, pdf::overlay::TranslationOverlay)> =
-                Vec::with_capacity(block_count);
-            let mut newly_translated_blocks: Vec<(BlockTranslationKey, String)> = Vec::new();
-
-            while let Some(item) = translation_stream.next().await {
-                match item {
-                    Ok((index, block_key, translated, block, newly_translated)) => {
-                        if newly_translated {
-                            newly_translated_blocks.push((block_key, translated.clone()));
-                        }
-                        translated_overlays.push((
-                            index,
-                            pdf::overlay::TranslationOverlay {
-                                bbox: block.bbox,
-                                translated,
-                                font_size: block.font_size,
-                                alignment: block.alignment,
-                                source_line_bboxes: block.line_bboxes,
-                                source_line_structure: block.line_structure,
-                            },
-                        ));
+            let mut cached_by_key: HashMap<BlockTranslationKey, String> = HashMap::new();
+            if !force && !block_meta.is_empty() {
+                let mut unique_keys: Vec<BlockTranslationKey> =
+                    Vec::with_capacity(block_meta.len());
+                let mut seen_keys = HashSet::with_capacity(block_meta.len());
+                for &(key, _) in &block_meta {
+                    if seen_keys.insert(key) {
+                        unique_keys.push(key);
                     }
-                    Err(err) => {
-                        // Persist completed block translations so retries avoid duplicate LLM calls.
-                        drop(translation_stream);
-                        self.cache
-                            .insert_blocks_batch(&newly_translated_blocks)
-                            .await;
-                        let current = tracing::Span::current();
-                        current.record("newly_translated", newly_translated_blocks.len());
-                        current.record(
-                            "duration_ms",
-                            blocks_started.elapsed().as_secs_f64() * 1_000.0,
-                        );
-                        current.record("error", tracing::field::display(&err));
-                        return Err(err);
+                }
+                let mut lookup_stream = stream::iter(unique_keys)
+                    .map(|key| {
+                        let cache = cache.clone();
+                        async move { (key, cache.get_block(&key).await) }
+                    })
+                    .buffer_unordered(MAX_CONCURRENT_BLOCK_TRANSLATIONS);
+                while let Some((key, value)) = lookup_stream.next().await {
+                    if let Some(translated) = value {
+                        cached_by_key.insert(key, translated);
                     }
                 }
             }
-            translated_overlays.sort_unstable_by_key(|(index, _)| *index);
-            let overlays: Vec<pdf::overlay::TranslationOverlay> = translated_overlays
-                .into_iter()
-                .map(|(_, overlay)| overlay)
-                .collect();
+
+            let mut cache_hits = 0usize;
+            let mut cache_misses = 0usize;
+            let mut resolutions: Vec<BlockResolution> = Vec::with_capacity(block_count);
+            let mut unique_misses: Vec<UniqueBlockMiss> = Vec::new();
+            let mut dedup_map: HashMap<(&str, Option<usize>), usize> = HashMap::new();
+
+            for (block, &(block_key, expected_line_count)) in
+                non_empty_blocks.iter().zip(&block_meta)
+            {
+                if let Some(cached_text) = cached_by_key.get(&block_key) {
+                    cache_hits += 1;
+                    resolutions.push(BlockResolution::Cached(cached_text.clone()));
+                } else {
+                    cache_misses += 1;
+                    let dedup_key = (block.text.as_str(), expected_line_count);
+                    let unique_index = if let Some(&existing) = dedup_map.get(&dedup_key) {
+                        existing
+                    } else {
+                        let next = unique_misses.len();
+                        dedup_map.insert(dedup_key, next);
+                        unique_misses.push(UniqueBlockMiss {
+                            key: block_key,
+                            text: block.text.clone(),
+                            expected_line_count,
+                        });
+                        next
+                    };
+                    resolutions.push(BlockResolution::Pending { unique_index });
+                }
+            }
+            drop(dedup_map);
+
+            let unique_count = unique_misses.len();
+            let use_batch = translator.supports_batch() && unique_count > 0;
+            let chunk_ranges = if use_batch {
+                translator::partition_batch_ranges(&unique_misses, |miss| miss.text.chars().count())
+            } else {
+                Vec::new()
+            };
+            let chunk_count = if use_batch {
+                chunk_ranges.len()
+            } else {
+                unique_count
+            };
+
+            let current = tracing::Span::current();
+            current.record("cache_hits", cache_hits);
+            current.record("cache_misses", cache_misses);
+            current.record("unique_misses", unique_count);
+            current.record("chunks", chunk_count);
+
+            let mut translated_by_unique: Vec<Option<String>> = vec![None; unique_count];
+            let mut newly_translated_blocks: Vec<(BlockTranslationKey, String)> =
+                Vec::with_capacity(unique_count);
+
+            if use_batch {
+                let mut pending_iter = unique_misses.into_iter().enumerate();
+                let mut chunk_batches: Vec<Vec<(usize, UniqueBlockMiss)>> =
+                    Vec::with_capacity(chunk_ranges.len());
+                for range in chunk_ranges {
+                    let chunk_len = range.len();
+                    let mut chunk = Vec::with_capacity(chunk_len);
+                    for _ in 0..chunk_len {
+                        if let Some(entry) = pending_iter.next() {
+                            chunk.push(entry);
+                        }
+                    }
+                    if !chunk.is_empty() {
+                        chunk_batches.push(chunk);
+                    }
+                }
+
+                let mut chunk_stream = stream::iter(chunk_batches)
+                    .map(|chunk| {
+                        let translator = Arc::clone(&translator);
+                        let source_lang = source_lang.clone();
+                        let target_lang = target_lang.clone();
+                        async move {
+                            let items: Vec<BatchTranslationItem<'_>> = chunk
+                                .iter()
+                                .enumerate()
+                                .map(|(local_id, (_, miss))| {
+                                    BatchTranslationItem::new(
+                                        local_id,
+                                        &miss.text,
+                                        miss.expected_line_count,
+                                    )
+                                })
+                                .collect();
+                            let translated = translator
+                                .translate_batch(&items, &source_lang, &target_lang)
+                                .await?;
+                            if translated.len() != chunk.len() {
+                                return Err(Error::TranslationInvalidResponse(format!(
+                                    "batch translator returned {} items for {} inputs",
+                                    translated.len(),
+                                    chunk.len()
+                                )));
+                            }
+                            let mut paired = Vec::with_capacity(chunk.len());
+                            for ((unique_idx, miss), text) in chunk.into_iter().zip(translated) {
+                                if text.trim().is_empty() {
+                                    return Err(Error::TranslationInvalidResponse(
+                                        "Translator returned an empty block translation"
+                                            .to_string(),
+                                    ));
+                                }
+                                paired.push((unique_idx, miss.key, text));
+                            }
+                            Ok::<_, Error>(paired)
+                        }
+                    })
+                    .buffer_unordered(MAX_CONCURRENT_BLOCK_TRANSLATIONS);
+
+                while let Some(chunk_result) = chunk_stream.next().await {
+                    match chunk_result {
+                        Ok(entries) => {
+                            for (unique_idx, key, text) in entries {
+                                newly_translated_blocks.push((key, text.clone()));
+                                if let Some(slot) = translated_by_unique.get_mut(unique_idx) {
+                                    *slot = Some(text);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            // Persist completed block translations so retries avoid duplicate LLM calls.
+                            drop(chunk_stream);
+                            self.cache
+                                .insert_blocks_batch(&newly_translated_blocks)
+                                .await;
+                            let current = tracing::Span::current();
+                            current.record("newly_translated", newly_translated_blocks.len());
+                            current.record(
+                                "duration_ms",
+                                blocks_started.elapsed().as_secs_f64() * 1_000.0,
+                            );
+                            current.record("error", tracing::field::display(&err));
+                            return Err(err);
+                        }
+                    }
+                }
+            } else if unique_count > 0 {
+                let mut translation_stream = stream::iter(unique_misses.into_iter().enumerate())
+                    .map(|(unique_idx, miss)| {
+                        let translator = Arc::clone(&translator);
+                        let source_lang = source_lang.clone();
+                        let target_lang = target_lang.clone();
+                        async move {
+                            let translated = translator
+                                .translate(&miss.text, &source_lang, &target_lang)
+                                .await?;
+                            if translated.trim().is_empty() {
+                                return Err(Error::TranslationInvalidResponse(
+                                    "Translator returned an empty block translation".to_string(),
+                                ));
+                            }
+                            Ok::<_, Error>((unique_idx, miss.key, translated))
+                        }
+                    })
+                    .buffer_unordered(MAX_CONCURRENT_BLOCK_TRANSLATIONS);
+
+                while let Some(item) = translation_stream.next().await {
+                    match item {
+                        Ok((unique_idx, key, text)) => {
+                            newly_translated_blocks.push((key, text.clone()));
+                            if let Some(slot) = translated_by_unique.get_mut(unique_idx) {
+                                *slot = Some(text);
+                            }
+                        }
+                        Err(err) => {
+                            // Persist completed block translations so retries avoid duplicate LLM calls.
+                            drop(translation_stream);
+                            self.cache
+                                .insert_blocks_batch(&newly_translated_blocks)
+                                .await;
+                            let current = tracing::Span::current();
+                            current.record("newly_translated", newly_translated_blocks.len());
+                            current.record(
+                                "duration_ms",
+                                blocks_started.elapsed().as_secs_f64() * 1_000.0,
+                            );
+                            current.record("error", tracing::field::display(&err));
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+
+            let mut overlays: Vec<pdf::overlay::TranslationOverlay> =
+                Vec::with_capacity(block_count);
+            for (block, resolution) in non_empty_blocks.into_iter().zip(resolutions) {
+                let translated = match resolution {
+                    BlockResolution::Cached(text) => text,
+                    BlockResolution::Pending { unique_index } => translated_by_unique
+                        .get(unique_index)
+                        .and_then(Option::as_ref)
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::TranslationInvalidResponse(
+                                "missing translation for deduplicated block".to_string(),
+                            )
+                        })?,
+                };
+                overlays.push(pdf::overlay::TranslationOverlay {
+                    bbox: block.bbox,
+                    translated,
+                    font_size: block.font_size,
+                    alignment: block.alignment,
+                    source_line_bboxes: block.line_bboxes,
+                    source_line_structure: block.line_structure,
+                });
+            }
+
             let current = tracing::Span::current();
             current.record("newly_translated", newly_translated_blocks.len());
             current.record(

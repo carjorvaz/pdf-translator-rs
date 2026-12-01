@@ -1,9 +1,13 @@
 mod openai;
 mod traits;
 
-pub(crate) use openai::validate_http_url;
-pub use openai::{OpenAiTranslator, PooledHttpClient, ValidatedApiBase};
-pub use traits::{TranslateFuture, Translator, TranslatorInfo};
+pub use openai::{
+    MAX_BATCH_BLOCKS, MAX_BATCH_INPUT_CHARS, OpenAiTranslator, PooledHttpClient, ValidatedApiBase,
+};
+pub(crate) use openai::{partition_batch_ranges, validate_http_url};
+pub use traits::{
+    BatchTranslationItem, TranslateBatchFuture, TranslateFuture, Translator, TranslatorInfo,
+};
 
 use std::sync::Arc;
 

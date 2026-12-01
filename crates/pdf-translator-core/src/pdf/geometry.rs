@@ -124,13 +124,13 @@ impl ValidRect {
     }
 
     #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self {
-            x0: self.x0.min(other.x0),
-            y0: self.y0.min(other.y0),
-            x1: self.x1.max(other.x1),
-            y1: self.y1.max(other.y1),
-        }
+    pub fn try_union(self, other: Self) -> Option<Self> {
+        Self::try_new(
+            self.x0.min(other.x0),
+            self.y0.min(other.y0),
+            self.x1.max(other.x1),
+            self.y1.max(other.y1),
+        )
     }
 
     #[must_use]
@@ -144,11 +144,18 @@ impl ValidRect {
     }
 
     pub fn overlaps_significantly(self, other: Self, min_ratio: f32) -> bool {
-        let width = (self.x1.min(other.x1) - self.x0.max(other.x0)).max(0.0);
-        let height = (self.y1.min(other.y1) - self.y0.max(other.y0)).max(0.0);
-        let intersection = width * height;
-        let smaller = (self.width() * self.height()).min(other.width() * other.height());
-        smaller > 0.0 && intersection / smaller >= min_ratio
+        // Compute areas in f64 so valid f32 extents never underflow to 0 or overflow to inf.
+        let inter_w =
+            (f64::from(self.x1.min(other.x1)) - f64::from(self.x0.max(other.x0))).max(0.0);
+        let inter_h =
+            (f64::from(self.y1.min(other.y1)) - f64::from(self.y0.max(other.y0))).max(0.0);
+        let inter_area = inter_w * inter_h;
+        let area_self =
+            (f64::from(self.x1) - f64::from(self.x0)) * (f64::from(self.y1) - f64::from(self.y0));
+        let area_other = (f64::from(other.x1) - f64::from(other.x0))
+            * (f64::from(other.y1) - f64::from(other.y0));
+        let smaller = area_self.min(area_other);
+        smaller > 0.0 && inter_area / smaller >= f64::from(min_ratio)
     }
 }
 

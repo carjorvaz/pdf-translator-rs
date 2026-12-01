@@ -165,6 +165,114 @@ stage_static_checks() {
     '^source = "git\+' \
     Cargo.lock
 
+  if ! awk '
+    BEGIN {
+      expected_source = "registry+https://github.com/rust-lang/crates.io-index"
+      in_pkg = 0
+      pkg_count = 0
+      err = 0
+    }
+    function validate_pkg() {
+      if (name_count != 1 || name == "") {
+        printf "error: Cargo.lock [[package]] entry #%d is missing a unique name\n", pkg_count
+        err = 1
+        return
+      }
+      if (name == "pdf-translator-core" || name == "pdf-translator-cli" || name == "pdf-translator-web") {
+        ws_seen[name]++
+        if (source_count > 0 || checksum_count > 0) {
+          printf "error: workspace member %s (%s) unexpectedly defines source/checksum in Cargo.lock\n", name, version
+          err = 1
+        }
+        return
+      }
+      if (source_count != 1 || source != expected_source) {
+        printf "error: Cargo.lock package %s (%s) has invalid source %s (expected %s)\n", name, version, (source == "" ? "<missing>" : source), expected_source
+        err = 1
+      }
+      if (checksum_count != 1 || length(checksum) != 64 || checksum !~ /^[0-9a-f]+$/) {
+        printf "error: Cargo.lock package %s (%s) has invalid checksum %s\n", name, version, (checksum == "" ? "<missing>" : checksum)
+        err = 1
+      }
+    }
+    {
+      sub(/\r$/, "")
+    }
+    $0 == "[[package]]" {
+      if (in_pkg) validate_pkg()
+      in_pkg = 1
+      pkg_count++
+      name = ""
+      version = ""
+      source = ""
+      checksum = ""
+      name_count = 0
+      source_count = 0
+      checksum_count = 0
+      next
+    }
+    /^\[/ {
+      if (in_pkg) validate_pkg()
+      in_pkg = 0
+      next
+    }
+    in_pkg && /^name[ \t]*=/ {
+      name_count++
+      if ($0 ~ /^name = "[^"]+"$/) {
+        name = $0
+        sub(/^name = "/, "", name)
+        sub(/"$/, "", name)
+      } else {
+        name = ""
+      }
+      next
+    }
+    in_pkg && /^version[ \t]*=/ {
+      if ($0 ~ /^version = "[^"]+"$/) {
+        version = $0
+        sub(/^version = "/, "", version)
+        sub(/"$/, "", version)
+      }
+      next
+    }
+    in_pkg && /^source[ \t]*=/ {
+      source_count++
+      if ($0 ~ /^source = "[^"]+"$/) {
+        source = $0
+        sub(/^source = "/, "", source)
+        sub(/"$/, "", source)
+      } else {
+        source = "<malformed>"
+      }
+      next
+    }
+    in_pkg && /^checksum[ \t]*=/ {
+      checksum_count++
+      if ($0 ~ /^checksum = "[^"]+"$/) {
+        checksum = $0
+        sub(/^checksum = "/, "", checksum)
+        sub(/"$/, "", checksum)
+      } else {
+        checksum = "<malformed>"
+      }
+      next
+    }
+    END {
+      if (in_pkg) validate_pkg()
+      if (pkg_count == 0) {
+        print "error: Cargo.lock contains no [[package]] entries"
+        err = 1
+      }
+      if (ws_seen["pdf-translator-core"] != 1 || ws_seen["pdf-translator-cli"] != 1 || ws_seen["pdf-translator-web"] != 1) {
+        print "error: Cargo.lock must contain each workspace member (pdf-translator-core, pdf-translator-cli, pdf-translator-web) exactly once"
+        err = 1
+      }
+      exit err
+    }
+  ' Cargo.lock >&2; then
+    failed=1
+  fi
+
   if [[ -e docs || -L docs ]]; then
     printf 'error: forbidden path exists: docs/\n' >&2
     failed=1

@@ -6,7 +6,7 @@ cd "$repo_root"
 
 url='https://archive.org/download/fablesdelfontain00lfonrich/fablesdelfontain00lfonrich.pdf'
 expected_size=41238362
-expected_md5='a1bc580406adb067226e2f2326e92cb2'
+expected_sha256='cbafae6cef41a1deac3adfaf92802268e807361001105cf415a8e62208634b26'
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/pdf-translator"
 pdf_path="$cache_dir/fablesdelfontain00lfonrich.pdf"
 output_path="${1:-}"
@@ -32,16 +32,16 @@ if [[ "$actual_size" != "$expected_size" ]]; then
   printf 'unexpected PDF size: got %s, expected %s\n' "$actual_size" "$expected_size" >&2
   exit 1
 fi
-if command -v md5 >/dev/null 2>&1; then
-  actual_md5=$(md5 -q "$pdf_path")
-elif command -v md5sum >/dev/null 2>&1; then
-  actual_md5=$(md5sum "$pdf_path" | cut -d ' ' -f1)
+if command -v sha256sum >/dev/null 2>&1; then
+  actual_sha256=$(sha256sum "$pdf_path" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+  actual_sha256=$(shasum -a 256 "$pdf_path" | awk '{print $1}')
 else
-  printf 'need md5 (macOS) or md5sum (Linux)\n' >&2
+  printf 'need sha256sum (Linux) or shasum (macOS)\n' >&2
   exit 1
 fi
-if [[ "$actual_md5" != "$expected_md5" ]]; then
-  printf 'unexpected PDF MD5: got %s, expected %s\n' "$actual_md5" "$expected_md5" >&2
+if [[ "$actual_sha256" != "$expected_sha256" ]]; then
+  printf 'unexpected PDF SHA-256: got %s, expected %s\n' "$actual_sha256" "$expected_sha256" >&2
   exit 1
 fi
 

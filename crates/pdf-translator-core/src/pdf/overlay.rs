@@ -205,7 +205,7 @@ fn source_expansions(overlays: &[TranslationOverlay]) -> Vec<Option<SourceExpans
             let mut union_rect = source_rects[0];
             let mut max_line_height = source_rects[0].height();
             for &rect in &source_rects[1..] {
-                union_rect = union_rect.union(rect);
+                union_rect = union_rect.try_union(rect)?;
                 max_line_height = max_line_height.max(rect.height());
             }
             Some(SemanticGroupCandidate {
