@@ -641,38 +641,44 @@ async fn run_cli(args: Args, dotenv: &DotEnv) -> Result<()> {
     let output_path = resolved_output_path(&args.input, args.output, &config.target_lang);
     reject_input_alias(&args.input, &output_path)?;
 
-    info!("Loading PDF: {}", args.input.display());
-    let doc = PdfDocument::from_file(&args.input)
-        .with_context(|| format!("Failed to load PDF: {}", args.input.display()))?;
-
-    let total_pages = doc.page_count();
-    info!("Document has {} pages", total_pages);
-
-    let pages = if let Some(ref page_spec) = args.pages {
-        parse_page_range(page_spec, &doc)?
-    } else {
-        (0..total_pages)
-            .map(|page_num| doc.page_index(page_num))
-            .collect::<pdf_translator_core::Result<Vec<_>>>()
-            .context("Document contains an invalid page index")?
-    };
-
-    if pages.is_empty() {
-        bail!("No valid pages to translate");
-    }
-
     let doc_span = info_span!(
         "translate_document",
         input = %args.input.display(),
         output = %output_path.display(),
-        total_pages,
-        selected_pages = pages.len(),
+        total_pages = tracing::field::Empty,
+        selected_pages = tracing::field::Empty,
         concurrency = concurrency.get(),
         source_lang = %config.source_lang,
         target_lang = %config.target_lang,
     );
 
     async move {
+        info!("Loading PDF: {}", args.input.display());
+        let input_path = args.input;
+        let display_input = input_path.display().to_string();
+        let doc = spawn_blocking_traced(move || PdfDocument::from_file(&input_path))
+            .await
+            .context("PDF loading worker failed")?
+            .with_context(|| format!("Failed to load PDF: {display_input}"))?;
+
+        let total_pages = doc.page_count();
+        let current_span = tracing::Span::current();
+        current_span.record("total_pages", total_pages);
+        info!("Document has {} pages", total_pages);
+
+        let pages = if let Some(ref page_spec) = args.pages {
+            parse_page_range(page_spec, &doc)?
+        } else {
+            (0..total_pages)
+                .map(|page_num| doc.page_index(page_num))
+                .collect::<pdf_translator_core::Result<Vec<_>>>()
+                .context("Document contains an invalid page index")?
+        };
+
+        if pages.is_empty() {
+            bail!("No valid pages to translate");
+        }
+        current_span.record("selected_pages", pages.len());
         info!(
             "Translating {} pages with concurrency {}",
             pages.len(),

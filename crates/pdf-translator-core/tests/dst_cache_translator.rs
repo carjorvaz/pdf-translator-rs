@@ -2292,6 +2292,7 @@ enum ParsedLlmPrompt {
 struct CapturedLlmCall {
     headers_lower: HashMap<String, String>,
     prompt: ParsedLlmPrompt,
+    body_json: serde_json::Value,
 }
 
 impl CapturedLlmCall {
@@ -2300,11 +2301,29 @@ impl CapturedLlmCall {
             .get(&name.to_ascii_lowercase())
             .map(String::as_str)
     }
+
+    fn response_format(&self) -> Option<&serde_json::Value> {
+        self.body_json.get("response_format")
+    }
+
+    fn response_format_type(&self) -> Option<&str> {
+        self.response_format()
+            .and_then(|rf| rf.get("type"))
+            .and_then(serde_json::Value::as_str)
+    }
 }
 
-fn parse_llm_request_body(body: &[u8]) -> ParsedLlmPrompt {
-    let payload: serde_json::Value = serde_json::from_slice(body).unwrap();
-    let content = payload["messages"][0]["content"].as_str().unwrap_or("");
+fn parse_llm_request_body(payload: &serde_json::Value) -> ParsedLlmPrompt {
+    let content = payload["messages"]
+        .as_array()
+        .and_then(|msgs| {
+            msgs.iter()
+                .rev()
+                .find(|m| m["role"].as_str() == Some("user"))
+                .or_else(|| msgs.first())
+        })
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
     if let Some((_, json_part)) = content.split_once("\n\nInput JSON:\n")
         && let Ok(batch_val) = serde_json::from_str::<serde_json::Value>(json_part.trim())
         && let Some(items) = batch_val["items"].as_array()
@@ -2357,10 +2376,12 @@ where
                     return;
                 };
                 let headers_lower = parse_header_map(&raw_headers);
-                let prompt = parse_llm_request_body(&body);
+                let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let prompt = parse_llm_request_body(&body_json);
                 let call = CapturedLlmCall {
                     headers_lower,
                     prompt,
+                    body_json,
                 };
                 let call_idx = counter_conn.fetch_add(1, Ordering::SeqCst);
                 recorded_conn.lock().unwrap().push(call.clone());
@@ -3269,7 +3290,15 @@ async fn otlp_batch_span_hierarchy_attributes_fallback_and_traceparent() {
 
     let (llm_addr, llm_calls, llm_task) = spawn_dynamic_llm_server(|call, _| match &call.prompt {
         ParsedLlmPrompt::Batch(items) => {
-            if items.iter().any(|i| i.text.contains("FallbackTrigger")) {
+            if items.iter().any(|i| i.text.contains("DowngradeTrigger"))
+                && call.response_format_type() == Some("json_schema")
+            {
+                ScriptedResponse::json(
+                    400,
+                    "Bad Request",
+                    r#"{"error":{"message":"json_schema response_format is not supported"}}"#,
+                )
+            } else if items.iter().any(|i| i.text.contains("FallbackTrigger")) {
                 ScriptedResponse::completion("Not JSON prose response", "stop")
             } else {
                 ScriptedResponse::completion(&batch_json_response(items, "OTLP"), "stop")
@@ -3332,6 +3361,19 @@ async fn otlp_batch_span_hierarchy_attributes_fallback_and_traceparent() {
         .await
         .unwrap();
 
+    // Trace 3: 2 unique blocks where json_schema returns 400 -> atomic downgrade to json_object.
+    let dg_pdf = PdfDocument::from_bytes(multi_block_tall_pdf(&[
+        "DowngradeTrigger One",
+        "DowngradeTrigger Two",
+    ]))
+    .unwrap();
+    let dg_root = tracing::info_span!("batch_downgrade_root");
+    pdf_translator
+        .translate_page(&dg_pdf, dg_pdf.page_index(0).unwrap())
+        .instrument(dg_root)
+        .await
+        .unwrap();
+
     otlp_guard.shutdown().await;
     collector_task.abort();
     llm_task.abort();
@@ -3389,6 +3431,10 @@ async fn otlp_batch_span_hierarchy_attributes_fallback_and_traceparent() {
     assert_eq!(ok_batch["parentSpanId"], ok_blocks["spanId"]);
     assert_eq!(span_attr(ok_batch, "batch_size").unwrap()["intValue"], "3");
     assert_eq!(
+        span_attr(ok_batch, "response_format").unwrap()["stringValue"],
+        "json_schema"
+    );
+    assert_eq!(
         span_attr(ok_batch, "fallback_to_single").unwrap()["boolValue"],
         false
     );
@@ -3404,8 +3450,8 @@ async fn otlp_batch_span_hierarchy_attributes_fallback_and_traceparent() {
     let calls = llm_calls.lock().unwrap().clone();
     assert_eq!(
         calls.len(),
-        5,
-        "1 ok batch + 1 failed batch + 3 fallback singles"
+        7,
+        "1 ok batch + 1 failed batch + 3 fallback singles + 2 downgrade attempts"
     );
     let ok_tp = calls[0]
         .header("traceparent")
@@ -3435,6 +3481,10 @@ async fn otlp_batch_span_hierarchy_attributes_fallback_and_traceparent() {
         .find(|s| s["traceId"].as_str() == Some(fb_trace_id))
         .expect("fallback llm_translate_batch span");
     assert_eq!(fb_batch["parentSpanId"], fb_blocks["spanId"]);
+    assert_eq!(
+        span_attr(fb_batch, "response_format").unwrap()["stringValue"],
+        "json_schema"
+    );
     assert_eq!(
         span_attr(fb_batch, "fallback_to_single").unwrap()["boolValue"],
         true
@@ -3466,7 +3516,7 @@ async fn otlp_batch_span_hierarchy_attributes_fallback_and_traceparent() {
         .filter_map(|s| s["spanId"].as_str())
         .collect();
     assert_eq!(fb_attempt_ids.len(), 4);
-    for call in &calls[1..] {
+    for call in &calls[1..5] {
         let tp = call
             .header("traceparent")
             .expect("fallback LLM call missing traceparent");
@@ -3474,5 +3524,490 @@ async fn otlp_batch_span_hierarchy_attributes_fallback_and_traceparent() {
         assert_eq!(format!("{:032x}", tid.get()), fb_trace_id);
         let sid_hex = format!("{:016x}", sid.get());
         assert!(fb_attempt_ids.contains(sid_hex.as_str()));
+    }
+
+    // Verify Trace 3 records downgraded response_format="json_object", attempts=2, and WARN event.
+    let dg_root_span = &spans_by_name["batch_downgrade_root"][0];
+    let dg_trace_id = dg_root_span["traceId"].as_str().unwrap();
+    let dg_batch = spans_by_name["llm_translate_batch"]
+        .iter()
+        .find(|s| s["traceId"].as_str() == Some(dg_trace_id))
+        .expect("downgrade llm_translate_batch span");
+    assert_eq!(
+        span_attr(dg_batch, "response_format").unwrap()["stringValue"],
+        "json_object"
+    );
+    assert_eq!(span_attr(dg_batch, "attempts").unwrap()["intValue"], "2");
+    assert_eq!(
+        span_attr(dg_batch, "http_status").unwrap()["intValue"],
+        "200"
+    );
+    assert_eq!(dg_batch["status"]["code"].as_u64(), Some(0));
+    assert!(
+        dg_batch["events"]
+            .as_array()
+            .is_some_and(|events| !events.is_empty()),
+        "downgraded llm_translate_batch should record WARN event"
+    );
+}
+
+#[tokio::test]
+async fn dst_batch_response_format_schema_downgrade_sticky_and_fast_fail() {
+    let base_seed = dst_seed(DEFAULT_CACHE_DST_SEED);
+    let trials = dst_trials(4);
+    let mut rng = SplitMix64::new(base_seed ^ 0x5050_0005);
+
+    // 1. Default batch request sends strict json_schema and tightened system/user prompt;
+    // single-block request omits response_format.
+    {
+        let (addr, recorded, server_task) =
+            spawn_dynamic_llm_server(|call, _| match &call.prompt {
+                ParsedLlmPrompt::Batch(items) => {
+                    ScriptedResponse::completion(&batch_json_response(items, "EN"), "stop")
+                }
+                ParsedLlmPrompt::Single(text) => {
+                    ScriptedResponse::completion(&format!("EN:{text}"), "stop")
+                }
+            })
+            .await;
+
+        let translator = OpenAiTranslator::with_client(
+            virtual_clock_client(),
+            ValidatedApiBase::parse(&format!("http://{addr}/v1")).unwrap(),
+            None,
+            "qwen3-1.7b".to_string(),
+            0,
+            10,
+        );
+
+        let items = [
+            BatchTranslationItem::new(0, "La cigale ayant chanté\nTout l'été", Some(2)),
+            BatchTranslationItem::new(1, "Se trouva fort dépourvue", None),
+        ];
+        let out = translator
+            .translate_batch(&items, &Lang::new("fr"), &Lang::new("en"))
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "EN:La cigale ayant chanté\nEN:Tout l'été",
+                "EN:Se trouva fort dépourvue"
+            ]
+        );
+
+        let single_out = translator
+            .translate("Bonjour", &Lang::new("fr"), &Lang::new("en"))
+            .await
+            .unwrap();
+        assert_eq!(single_out, "EN:Bonjour");
+
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+
+        let expected_rf = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "pdf_translation_batch",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "translations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "integer" },
+                                    "text": { "type": "string" }
+                                },
+                                "required": ["id", "text"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["translations"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        assert_eq!(calls[0].response_format(), Some(&expected_rf));
+        assert_eq!(calls[0].response_format_type(), Some("json_schema"));
+
+        let msgs = calls[0].body_json["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"].as_str(), Some("system"));
+        assert_eq!(msgs[1]["role"].as_str(), Some("user"));
+        let sys_text = msgs[0]["content"].as_str().unwrap();
+        let usr_text = msgs[1]["content"].as_str().unwrap();
+        assert!(sys_text.contains("French") && sys_text.contains("English"));
+        assert!(sys_text.contains("untranslated"));
+        assert!(sys_text.contains("lines"));
+        assert!(usr_text.contains("French") && usr_text.contains("English"));
+        assert!(usr_text.contains("untranslated"));
+
+        assert!(
+            calls[1].response_format().is_none(),
+            "single-block translate must omit response_format"
+        );
+        server_task.abort();
+    }
+
+    // 2. Lock-free downgrade JsonSchema -> JsonObject sticks across subsequent batch calls
+    // with zero redundant 400s, even when retry_count == 0.
+    {
+        let (addr, recorded, server_task) =
+            spawn_dynamic_llm_server(|call, _| match &call.prompt {
+                ParsedLlmPrompt::Batch(items) => {
+                    if call.response_format_type() == Some("json_schema") {
+                        ScriptedResponse::json(
+                            400,
+                            "Bad Request",
+                            r#"{"error":{"message":"Unsupported response_format: json_schema"}}"#,
+                        )
+                    } else {
+                        ScriptedResponse::completion(&batch_json_response(items, "JO"), "stop")
+                    }
+                }
+                ParsedLlmPrompt::Single(text) => {
+                    ScriptedResponse::completion(&format!("SINGLE:{text}"), "stop")
+                }
+            })
+            .await;
+
+        let translator = OpenAiTranslator::with_client(
+            virtual_clock_client(),
+            ValidatedApiBase::parse(&format!("http://{addr}/v1")).unwrap(),
+            None,
+            "json-object-only-model".to_string(),
+            0,
+            10,
+        );
+
+        let page1 = [
+            BatchTranslationItem::new(0, "Page 1 Block A", None),
+            BatchTranslationItem::new(1, "Page 1 Block B", None),
+        ];
+        let out1 = translator
+            .translate_batch(&page1, &Lang::new("fr"), &Lang::new("en"))
+            .await
+            .unwrap();
+        assert_eq!(out1, vec!["JO:Page 1 Block A", "JO:Page 1 Block B"]);
+
+        let page2 = [
+            BatchTranslationItem::new(0, "Page 2 Block A", None),
+            BatchTranslationItem::new(1, "Page 2 Block B", None),
+        ];
+        let out2 = translator
+            .translate_batch(&page2, &Lang::new("fr"), &Lang::new("en"))
+            .await
+            .unwrap();
+        assert_eq!(out2, vec!["JO:Page 2 Block A", "JO:Page 2 Block B"]);
+
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3, "page 1: 400+200; page 2: direct 200");
+        assert_eq!(calls[0].response_format_type(), Some("json_schema"));
+        assert_eq!(
+            calls[1].response_format(),
+            Some(&serde_json::json!({ "type": "json_object" }))
+        );
+        assert_eq!(
+            calls[2].response_format(),
+            Some(&serde_json::json!({ "type": "json_object" }))
+        );
+        server_task.abort();
+    }
+
+    // 3. Full lock-free downgrade JsonSchema -> JsonObject -> PlainPrompt sticks across
+    // subsequent sequential and concurrent batch calls, and PlainPrompt never retries 400s.
+    {
+        let reject_plain = Arc::new(AtomicBool::new(false));
+        let reject_plain_cb = Arc::clone(&reject_plain);
+        let (addr, recorded, server_task) =
+            spawn_dynamic_llm_server(move |call, _| match &call.prompt {
+                ParsedLlmPrompt::Batch(items) => match call.response_format_type() {
+                    Some("json_schema") => ScriptedResponse::json(
+                        422,
+                        "Unprocessable Entity",
+                        r#"{"detail":[{"type":"extra_forbidden","msg":"Unknown field response_format"}]}"#,
+                    ),
+                    Some("json_object") => ScriptedResponse::json(
+                        400,
+                        "Bad Request",
+                        r#"{"error":{"message":"GRAMMAR mode Not Supported"}}"#,
+                    ),
+                    None => {
+                        if reject_plain_cb.load(Ordering::SeqCst) {
+                            ScriptedResponse::json(
+                                400,
+                                "Bad Request",
+                                r#"{"error":{"message":"response_format not supported"}}"#,
+                            )
+                        } else {
+                            ScriptedResponse::completion(&batch_json_response(items, "PL"), "stop")
+                        }
+                    }
+                    Some(other) => panic!("unexpected response_format type: {other}"),
+                },
+                ParsedLlmPrompt::Single(text) => {
+                    ScriptedResponse::completion(&format!("SINGLE:{text}"), "stop")
+                }
+            })
+            .await;
+
+        let translator = Arc::new(OpenAiTranslator::with_client(
+            virtual_clock_client(),
+            ValidatedApiBase::parse(&format!("http://{addr}/v1")).unwrap(),
+            None,
+            "plain-only-model".to_string(),
+            0,
+            10,
+        ));
+
+        let page1 = [
+            BatchTranslationItem::new(0, "Plain P1 A", None),
+            BatchTranslationItem::new(1, "Plain P1 B", None),
+        ];
+        let out1 = translator
+            .translate_batch(&page1, &Lang::new("fr"), &Lang::new("en"))
+            .await
+            .unwrap();
+        assert_eq!(out1, vec!["PL:Plain P1 A", "PL:Plain P1 B"]);
+
+        let page2 = [
+            BatchTranslationItem::new(0, "Plain P2 A", None),
+            BatchTranslationItem::new(1, "Plain P2 B", None),
+        ];
+        let page3 = [
+            BatchTranslationItem::new(0, "Plain P3 A", None),
+            BatchTranslationItem::new(1, "Plain P3 B", None),
+        ];
+        let fr = Lang::new("fr");
+        let en = Lang::new("en");
+        let (res2, res3) = tokio::join!(
+            translator.translate_batch(&page2, &fr, &en),
+            translator.translate_batch(&page3, &fr, &en),
+        );
+        assert_eq!(res2.unwrap(), vec!["PL:Plain P2 A", "PL:Plain P2 B"]);
+        assert_eq!(res3.unwrap(), vec!["PL:Plain P3 A", "PL:Plain P3 B"]);
+
+        {
+            let calls = recorded.lock().unwrap().clone();
+            assert_eq!(
+                calls.len(),
+                5,
+                "page 1: 422+400+200; pages 2 and 3: 1 plain request each"
+            );
+            assert_eq!(calls[0].response_format_type(), Some("json_schema"));
+            assert_eq!(calls[1].response_format_type(), Some("json_object"));
+            assert!(calls[2].response_format().is_none());
+            assert!(calls[3].response_format().is_none());
+            assert!(calls[4].response_format().is_none());
+        }
+
+        // Once in PlainPrompt, even a 400 mentioning response_format must fast-fail in 1 attempt.
+        reject_plain.store(true, Ordering::SeqCst);
+        let calls_before = recorded.lock().unwrap().len();
+        let plain_err = translator
+            .translate_batch(&page1, &Lang::new("fr"), &Lang::new("en"))
+            .await
+            .expect_err("PlainPrompt 400 must fail fast");
+        assert!(matches!(plain_err, Error::TranslationRequest(_)));
+        assert_eq!(recorded.lock().unwrap().len(), calls_before + 1);
+        server_task.abort();
+    }
+
+    // 4. Concurrent batches racing on downgrade monotonically converge to PlainPrompt without reverting.
+    {
+        let (addr, recorded, server_task) =
+            spawn_dynamic_llm_server(|call, _| match &call.prompt {
+                ParsedLlmPrompt::Batch(items) => match call.response_format_type() {
+                    Some("json_schema") => ScriptedResponse::json(
+                        400,
+                        "Bad Request",
+                        r#"{"error":{"message":"schema rejected"}}"#,
+                    ),
+                    Some("json_object") => ScriptedResponse::json(
+                        422,
+                        "Unprocessable Entity",
+                        r#"{"error":{"message":"json_object unsupported"}}"#,
+                    ),
+                    None => {
+                        ScriptedResponse::completion(&batch_json_response(items, "CONC"), "stop")
+                    }
+                    Some(other) => panic!("unexpected response_format type: {other}"),
+                },
+                ParsedLlmPrompt::Single(text) => {
+                    ScriptedResponse::completion(&format!("SINGLE:{text}"), "stop")
+                }
+            })
+            .await;
+
+        let translator = Arc::new(OpenAiTranslator::with_client(
+            virtual_clock_client(),
+            ValidatedApiBase::parse(&format!("http://{addr}/v1")).unwrap(),
+            None,
+            "concurrent-downgrade-model".to_string(),
+            0,
+            10,
+        ));
+        let b1 = [
+            BatchTranslationItem::new(0, "Race 1A", None),
+            BatchTranslationItem::new(1, "Race 1B", None),
+        ];
+        let b2 = [
+            BatchTranslationItem::new(0, "Race 2A", None),
+            BatchTranslationItem::new(1, "Race 2B", None),
+        ];
+        let fr = Lang::new("fr");
+        let en = Lang::new("en");
+        let (r1, r2) = tokio::join!(
+            translator.translate_batch(&b1, &fr, &en),
+            translator.translate_batch(&b2, &fr, &en),
+        );
+        assert_eq!(r1.unwrap(), vec!["CONC:Race 1A", "CONC:Race 1B"]);
+        assert_eq!(r2.unwrap(), vec!["CONC:Race 2A", "CONC:Race 2B"]);
+
+        let calls_before = recorded.lock().unwrap().len();
+        let b3 = [
+            BatchTranslationItem::new(0, "After Race A", None),
+            BatchTranslationItem::new(1, "After Race B", None),
+        ];
+        let r3 = translator
+            .translate_batch(&b3, &Lang::new("fr"), &Lang::new("en"))
+            .await
+            .unwrap();
+        assert_eq!(r3, vec!["CONC:After Race A", "CONC:After Race B"]);
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), calls_before + 1);
+        assert!(calls[calls_before].response_format().is_none());
+        server_task.abort();
+    }
+
+    // 5. Unrelated HTTP 400 (invalid model) fast-fails on attempt 1 without downgrading or retrying.
+    {
+        let (addr, recorded, server_task) =
+            spawn_dynamic_llm_server(|call, idx| match &call.prompt {
+                ParsedLlmPrompt::Batch(items) => {
+                    if idx == 0 {
+                        ScriptedResponse::json(
+                            400,
+                            "Bad Request",
+                            r#"{"error":{"message":"invalid model: nonexistent-qwen"}}"#,
+                        )
+                    } else {
+                        ScriptedResponse::completion(&batch_json_response(items, "OK"), "stop")
+                    }
+                }
+                ParsedLlmPrompt::Single(text) => {
+                    ScriptedResponse::completion(&format!("SINGLE:{text}"), "stop")
+                }
+            })
+            .await;
+
+        let translator = OpenAiTranslator::with_client(
+            virtual_clock_client(),
+            ValidatedApiBase::parse(&format!("http://{addr}/v1")).unwrap(),
+            None,
+            "nonexistent-qwen".to_string(),
+            3,
+            5_000,
+        );
+        let items = [
+            BatchTranslationItem::new(0, "Fast Fail A", None),
+            BatchTranslationItem::new(1, "Fast Fail B", None),
+        ];
+        let err = translator
+            .translate_batch(&items, &Lang::new("fr"), &Lang::new("en"))
+            .await
+            .expect_err("invalid model HTTP 400 must fail fast");
+        assert!(
+            matches!(err, Error::TranslationRequest(ref msg) if msg.contains("invalid model")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            1,
+            "unrelated HTTP 400 must make exactly 1 attempt"
+        );
+
+        // Next call must still use JsonSchema (proving unrelated 400 did not downgrade).
+        let recovered = translator
+            .translate_batch(&items, &Lang::new("fr"), &Lang::new("en"))
+            .await
+            .unwrap();
+        assert_eq!(recovered, vec!["OK:Fast Fail A", "OK:Fast Fail B"]);
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].response_format_type(), Some("json_schema"));
+        assert_eq!(calls[1].response_format_type(), Some("json_schema"));
+        server_task.abort();
+    }
+
+    // 6. Seeded verification of all case-insensitive response_format rejection patterns on 400/422.
+    let patterns = [
+        "Response_Format rejected",
+        "JSON_SCHEMA invalid",
+        "json_object disallowed",
+        "Strict SCHEMA error",
+        "GRAMMAR build failed",
+        "Unknown Field provided",
+        "EXTRA_FORBIDDEN on body",
+        "Feature UNSUPPORTED here",
+        "Structured output Not Supported",
+    ];
+    for trial in 0..trials.max(patterns.len()) {
+        let msg = if trial < patterns.len() {
+            patterns[trial]
+        } else {
+            patterns[rng.range_usize(0, patterns.len())]
+        };
+        let status = if rng.gen_bool() { 400 } else { 422 };
+        let reason = if status == 400 {
+            "Bad Request"
+        } else {
+            "Unprocessable Entity"
+        };
+        let (addr, recorded, server_task) =
+            spawn_dynamic_llm_server(move |call, _| match &call.prompt {
+                ParsedLlmPrompt::Batch(items) => {
+                    if call.response_format_type() == Some("json_schema") {
+                        ScriptedResponse::json(status, reason, format!(r#"{{"error":"{msg}"}}"#))
+                    } else {
+                        ScriptedResponse::completion(&batch_json_response(items, "PAT"), "stop")
+                    }
+                }
+                ParsedLlmPrompt::Single(text) => {
+                    ScriptedResponse::completion(&format!("SINGLE:{text}"), "stop")
+                }
+            })
+            .await;
+
+        let translator = OpenAiTranslator::with_client(
+            virtual_clock_client(),
+            ValidatedApiBase::parse(&format!("http://{addr}/v1")).unwrap(),
+            None,
+            "pattern-model".to_string(),
+            0,
+            10,
+        );
+        let items = [
+            BatchTranslationItem::new(0, "Pattern A", None),
+            BatchTranslationItem::new(1, "Pattern B", None),
+        ];
+        let out = translator
+            .translate_batch(&items, &Lang::new("fr"), &Lang::new("en"))
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec!["PAT:Pattern A", "PAT:Pattern B"],
+            "DST_SEED={base_seed:#018x} trial={trial} status={status} msg={msg:?}"
+        );
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].response_format_type(), Some("json_schema"));
+        assert_eq!(calls[1].response_format_type(), Some("json_object"));
+        server_task.abort();
     }
 }

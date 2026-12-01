@@ -224,6 +224,7 @@ struct RecordedLlmRequest {
     source_text: String,
     raw_prompt: String,
     traceparent: Option<String>,
+    response_format_type: Option<String>,
 }
 
 enum MockReply {
@@ -348,12 +349,32 @@ async fn handle_llm_connection(
     while let Some((_req_line, headers, body)) = read_http_message(&mut stream, &mut buffer).await?
     {
         let body_str = String::from_utf8(body)?;
-        let prompt = extract_json_string_field(&body_str, "content").unwrap_or_default();
+        let parsed_body = parse_json(body_str.as_bytes());
+        let prompt = parsed_body
+            .as_ref()
+            .and_then(|json| json.get("messages").and_then(JsonVal::as_array))
+            .and_then(|msgs| {
+                msgs.iter()
+                    .rev()
+                    .find(|m| m.get("role").and_then(JsonVal::as_str) == Some("user"))
+                    .or_else(|| msgs.first())
+            })
+            .and_then(|m| m.get("content").and_then(JsonVal::as_str))
+            .map(str::to_owned)
+            .or_else(|| extract_json_string_field(&body_str, "content"))
+            .unwrap_or_default();
+        let response_format_type = parsed_body
+            .as_ref()
+            .and_then(|json| json.get("response_format"))
+            .and_then(|rf| rf.get("type"))
+            .and_then(JsonVal::as_str)
+            .map(str::to_owned);
         let source_text = extract_prompt_source_text(&prompt);
         let recorded = RecordedLlmRequest {
             source_text,
             raw_prompt: prompt,
             traceparent: headers.get("traceparent").cloned(),
+            response_format_type,
         };
         requests.lock().unwrap().push(recorded.clone());
 
@@ -634,6 +655,14 @@ fn parse_json(input: &[u8]) -> Option<JsonVal> {
 
     let mut idx = 0;
     parse_val(input, &mut idx)
+}
+
+fn otlp_span_attr<'a>(span: &'a JsonVal, key: &str) -> Option<&'a JsonVal> {
+    span.get("attributes")?
+        .as_array()?
+        .iter()
+        .find(|attr| attr.get("key").and_then(JsonVal::as_str) == Some(key))
+        .and_then(|attr| attr.get("value"))
 }
 
 fn extract_page_texts(pdf_path: &Path) -> Result<Vec<String>> {
@@ -1309,6 +1338,7 @@ async fn dst_cli_otlp_e2e_collector_trace_headers_and_traceparent() -> Result<()
     let observed: HashSet<&str> = spans_by_name.keys().map(String::as_str).collect();
     for required in [
         "translate_document",
+        "pdf_parse",
         "cli_translate_page",
         "translate_page",
         "extract_blocks",
@@ -1337,21 +1367,50 @@ async fn dst_cli_otlp_e2e_collector_trace_headers_and_traceparent() -> Result<()
         .and_then(JsonVal::as_str)
         .expect("doc spanId");
     assert!(doc_span.get("parentSpanId").is_none());
+    assert_eq!(
+        otlp_span_attr(doc_span, "total_pages")
+            .and_then(|v| v.get("intValue"))
+            .and_then(JsonVal::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        otlp_span_attr(doc_span, "selected_pages")
+            .and_then(|v| v.get("intValue"))
+            .and_then(JsonVal::as_str),
+        Some("2")
+    );
 
-    // Verify every translation-pipeline CLI + core span shares the single root traceId.
-    // (`pdf_parse` runs before `translate_document` opens so it may carry its own root traceId.)
+    // Every exported span across the entire CLI run (including pdf_parse) must share
+    // one single unbroken traceId rooted at translate_document.
+    let mut all_trace_ids = HashSet::new();
     for (name, spans) in &spans_by_name {
-        if name == "pdf_parse" {
-            continue;
-        }
         for span in spans {
+            let tid = span
+                .get("traceId")
+                .and_then(JsonVal::as_str)
+                .unwrap_or_else(|| panic!("span `{name}` missing traceId"));
+            all_trace_ids.insert(tid);
             assert_eq!(
-                span.get("traceId").and_then(JsonVal::as_str),
-                Some(root_trace_id),
+                tid, root_trace_id,
                 "span `{name}` broke single-trace propagation"
             );
         }
     }
+    assert_eq!(
+        all_trace_ids.len(),
+        1,
+        "expected exactly 1 traceId across all CLI spans, got {all_trace_ids:?}"
+    );
+
+    let pdf_parse_spans = &spans_by_name["pdf_parse"];
+    assert_eq!(pdf_parse_spans.len(), 1);
+    assert_eq!(
+        pdf_parse_spans[0]
+            .get("parentSpanId")
+            .and_then(JsonVal::as_str),
+        Some(doc_span_id),
+        "pdf_parse must be a direct child of translate_document"
+    );
 
     let combine_pdf_span = &spans_by_name["combine_pdf"][0];
     assert_eq!(
@@ -1558,6 +1617,10 @@ async fn dst_cli_multiblock_page_batches_single_request_and_exports_batch_otlp_s
         1,
         "4-block page with 1 duplicate must issue exactly 1 batched HTTP request"
     );
+    assert_eq!(
+        llm_reqs[0].response_format_type.as_deref(),
+        Some("json_schema")
+    );
 
     let pages = extract_page_texts(&output_path)?;
     assert_eq!(pages.len(), 1);
@@ -1597,13 +1660,45 @@ async fn dst_cli_multiblock_page_batches_single_request_and_exports_batch_otlp_s
         }
     }
 
-    let doc_trace_id = spans_by_name["translate_document"][0]
+    let doc_span = &spans_by_name["translate_document"][0];
+    let doc_trace_id = doc_span
         .get("traceId")
         .and_then(JsonVal::as_str)
         .expect("root traceId");
+    let doc_span_id = doc_span
+        .get("spanId")
+        .and_then(JsonVal::as_str)
+        .expect("doc spanId");
+
+    let mut all_trace_ids = HashSet::new();
+    for (name, spans) in &spans_by_name {
+        for span in spans {
+            let tid = span
+                .get("traceId")
+                .and_then(JsonVal::as_str)
+                .unwrap_or_else(|| panic!("span `{name}` missing traceId"));
+            all_trace_ids.insert(tid);
+            assert_eq!(
+                tid, doc_trace_id,
+                "span `{name}` broke single-trace propagation"
+            );
+        }
+    }
+    assert_eq!(all_trace_ids.len(), 1);
+    assert_eq!(
+        spans_by_name["pdf_parse"][0]
+            .get("parentSpanId")
+            .and_then(JsonVal::as_str),
+        Some(doc_span_id)
+    );
+
     let blocks_span = &spans_by_name["translate_blocks"][0];
     let batch_span = &spans_by_name["llm_translate_batch"][0];
     let attempt_span = &spans_by_name["llm_http_attempt"][0];
+    let batch_response_format = otlp_span_attr(batch_span, "response_format")
+        .and_then(|v| v.get("stringValue"))
+        .and_then(JsonVal::as_str);
+    assert_eq!(batch_response_format, Some("json_schema"));
     assert_eq!(
         batch_span.get("parentSpanId").and_then(JsonVal::as_str),
         blocks_span.get("spanId").and_then(JsonVal::as_str)

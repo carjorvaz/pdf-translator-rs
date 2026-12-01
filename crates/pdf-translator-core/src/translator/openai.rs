@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::stream::{self, StreamExt};
@@ -20,11 +21,23 @@ pub const MAX_BATCH_BLOCKS: usize = 16;
 pub const MAX_BATCH_INPUT_CHARS: usize = 8_000;
 
 const MAX_BATCH_FALLBACK_CONCURRENCY: usize = 4;
+const MAX_RESPONSE_FORMAT_DOWNGRADES: usize = 2;
 const MAX_SUCCESS_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_RETRY_AFTER_SECONDS: u64 = 300;
 const DEFAULT_RATE_LIMIT_DELAY_SECONDS: u64 = 5;
 const MAX_URL_BYTES: usize = 2_048;
+const RESPONSE_FORMAT_REJECTION_PATTERNS: [&str; 9] = [
+    "response_format",
+    "json_schema",
+    "json_object",
+    "schema",
+    "grammar",
+    "unknown field",
+    "extra_forbidden",
+    "unsupported",
+    "not supported",
+];
 
 pub fn partition_batch_ranges<T>(items: &[T], char_len: impl Fn(&T) -> usize) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
@@ -167,6 +180,165 @@ impl ValidatedApiBase {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum BatchResponseFormat {
+    JsonSchema = 0,
+    JsonObject = 1,
+    PlainPrompt = 2,
+}
+
+impl BatchResponseFormat {
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::JsonSchema,
+            1 => Self::JsonObject,
+            _ => Self::PlainPrompt,
+        }
+    }
+
+    const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::JsonSchema => "json_schema",
+            Self::JsonObject => "json_object",
+            Self::PlainPrompt => "plain",
+        }
+    }
+
+    const fn downgrade(self) -> Option<Self> {
+        match self {
+            Self::JsonSchema => Some(Self::JsonObject),
+            Self::JsonObject => Some(Self::PlainPrompt),
+            Self::PlainPrompt => None,
+        }
+    }
+
+    const fn payload(self) -> Option<ResponseFormatPayload> {
+        match self {
+            Self::JsonSchema => Some(ResponseFormatPayload::batch_json_schema()),
+            Self::JsonObject => Some(ResponseFormatPayload::JsonObject),
+            Self::PlainPrompt => None,
+        }
+    }
+}
+
+struct AtomicBatchResponseFormat(AtomicU8);
+
+impl AtomicBatchResponseFormat {
+    const fn new(initial: BatchResponseFormat) -> Self {
+        Self(AtomicU8::new(initial.as_u8()))
+    }
+
+    fn load(&self) -> BatchResponseFormat {
+        BatchResponseFormat::from_u8(self.0.load(Ordering::Acquire))
+    }
+
+    fn downgrade_from(&self, failed_mode: BatchResponseFormat) -> Option<BatchResponseFormat> {
+        let target = failed_mode.downgrade()?;
+        // Monotonic fetch_max prevents concurrent late 400s from reverting a stricter downgrade.
+        let prev = self.0.fetch_max(target.as_u8(), Ordering::AcqRel);
+        Some(BatchResponseFormat::from_u8(prev.max(target.as_u8())))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(tag = "type")]
+enum ResponseFormatPayload {
+    #[serde(rename = "json_schema")]
+    JsonSchema { json_schema: JsonSchemaSpec },
+    #[serde(rename = "json_object")]
+    JsonObject,
+}
+
+impl ResponseFormatPayload {
+    const fn batch_json_schema() -> Self {
+        Self::JsonSchema {
+            json_schema: JsonSchemaSpec {
+                name: "pdf_translation_batch",
+                strict: true,
+                schema: BatchOutputSchema {
+                    schema_type: "object",
+                    properties: BatchOutputProperties {
+                        translations: TranslationsArraySchema {
+                            schema_type: "array",
+                            items: TranslationEntrySchema {
+                                schema_type: "object",
+                                properties: TranslationEntryProperties {
+                                    id: PrimitiveSchema {
+                                        schema_type: "integer",
+                                    },
+                                    text: PrimitiveSchema {
+                                        schema_type: "string",
+                                    },
+                                },
+                                required: ["id", "text"],
+                                additional_properties: false,
+                            },
+                        },
+                    },
+                    required: ["translations"],
+                    additional_properties: false,
+                },
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct JsonSchemaSpec {
+    name: &'static str,
+    strict: bool,
+    schema: BatchOutputSchema,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchOutputSchema {
+    #[serde(rename = "type")]
+    schema_type: &'static str,
+    properties: BatchOutputProperties,
+    required: [&'static str; 1],
+    additional_properties: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct BatchOutputProperties {
+    translations: TranslationsArraySchema,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct TranslationsArraySchema {
+    #[serde(rename = "type")]
+    schema_type: &'static str,
+    items: TranslationEntrySchema,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TranslationEntrySchema {
+    #[serde(rename = "type")]
+    schema_type: &'static str,
+    properties: TranslationEntryProperties,
+    required: [&'static str; 2],
+    additional_properties: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct TranslationEntryProperties {
+    id: PrimitiveSchema,
+    text: PrimitiveSchema,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct PrimitiveSchema {
+    #[serde(rename = "type")]
+    schema_type: &'static str,
+}
+
 pub struct OpenAiTranslator {
     client: Client,
     api_base: ValidatedApiBase,
@@ -174,16 +346,19 @@ pub struct OpenAiTranslator {
     model: String,
     retry_count: u32,
     retry_delay_ms: u64,
+    batch_response_format: AtomicBatchResponseFormat,
 }
 
 #[derive(Debug, Serialize)]
-struct ChatRequest {
-    model: String,
-    messages: Vec<Message>,
+struct ChatRequest<'a> {
+    model: &'a str,
+    messages: &'a [Message],
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<ResponseFormatPayload>,
 }
 
 #[derive(Debug, Serialize)]
@@ -262,8 +437,14 @@ enum BatchCompletion {
     Truncated,
 }
 
+enum ChatAttemptResult<T> {
+    Ok(T),
+    Err(Error),
+    ResponseFormatRejected { status: u16, body: String },
+}
+
 struct RetryOutcome<T> {
-    result: Result<T>,
+    result: ChatAttemptResult<T>,
     attempts: u32,
     last_http_status: Option<u16>,
 }
@@ -382,6 +563,16 @@ fn is_missing_api_key(status: reqwest::StatusCode, body: &str) -> bool {
         return true;
     }
     status.as_u16() == 403 && body.to_ascii_lowercase().contains("api key")
+}
+
+fn is_response_format_rejection(status: reqwest::StatusCode, body: &str) -> bool {
+    if !matches!(status.as_u16(), 400 | 422) {
+        return false;
+    }
+    let lowered = body.to_ascii_lowercase();
+    RESPONSE_FORMAT_REJECTION_PATTERNS
+        .iter()
+        .any(|pattern| lowered.contains(pattern))
 }
 
 fn parse_first_choice(body: &[u8]) -> Result<Choice> {
@@ -542,6 +733,7 @@ impl OpenAiTranslator {
             model,
             retry_count: retry_count.min(MAX_RETRY_COUNT),
             retry_delay_ms: retry_delay_ms.min(MAX_RETRY_DELAY_MS),
+            batch_response_format: AtomicBatchResponseFormat::new(BatchResponseFormat::JsonSchema),
         }
     }
 
@@ -630,6 +822,27 @@ impl OpenAiTranslator {
         )
     }
 
+    fn create_batch_system_prompt(source: &Lang, target: &Lang, has_line_hints: bool) -> String {
+        let source_hint = match SourceLang::from_lang(source) {
+            SourceLang::Auto => String::new(),
+            SourceLang::Explicit(lang) => format!(" from {}", language_name(&lang)),
+        };
+        let line_hint = if has_line_hints {
+            " Preserve every newline; when an item specifies \"lines\": N, output exactly N newline-separated lines."
+        } else {
+            ""
+        };
+        format!(
+            "You are a precise translator. Translate EVERY item's \"text\" field{} into {}. \
+             Do not leave source text untranslated or copy input text verbatim when translation is required. \
+             Preserve every input \"id\" exactly.{} \
+             Output ONLY valid JSON of the form {{\"translations\":[{{\"id\":0,\"text\":\"...\"}}]}}.",
+            source_hint,
+            language_name(target),
+            line_hint,
+        )
+    }
+
     pub fn create_batch_prompt(
         items: &[BatchTranslationItem<'_>],
         source: &Lang,
@@ -639,9 +852,9 @@ impl OpenAiTranslator {
             SourceLang::Auto => String::new(),
             SourceLang::Explicit(lang) => format!(" from {}", language_name(&lang)),
         };
-        let has_line_hints = items
-            .iter()
-            .any(|item| item.expected_line_count.is_some() || item.text.contains('\n'));
+        let has_line_hints = items.iter().any(|item| {
+            item.expected_line_count.is_some_and(|count| count > 0) || item.text.contains('\n')
+        });
         let line_hint = if has_line_hints {
             " Preserve every existing newline; when an item includes \"lines\": N, output exactly N newline-separated lines."
         } else {
@@ -662,9 +875,9 @@ impl OpenAiTranslator {
             Error::TranslationRequest(format!("failed to serialize batch prompt: {err}"))
         })?;
         Ok(format!(
-            "Translate each item{} into {}.{} Return ONLY a JSON object of the form \
-             {{\"translations\":[{{\"id\":0,\"text\":\"...\"}}]}} with every input id preserved \
-             and no extra commentary.\n\nInput JSON:\n{}",
+            "Translate EVERY item's \"text\"{} into {} (do not leave source text untranslated).{} \
+             Preserve every \"id\" and return ONLY a JSON object of the form \
+             {{\"translations\":[{{\"id\":0,\"text\":\"...\"}}]}} with no extra commentary.\n\nInput JSON:\n{}",
             source_hint,
             language_name(target),
             line_hint,
@@ -674,18 +887,17 @@ impl OpenAiTranslator {
 
     async fn request_chat_with_retry<T: Send>(
         &self,
-        prompt: String,
+        messages: &[Message],
+        response_format: Option<ResponseFormatPayload>,
         parse: fn(&[u8]) -> Result<T>,
     ) -> RetryOutcome<T> {
         let url = self.api_base.chat_completions_url().clone();
         let request = ChatRequest {
-            model: self.model.clone(),
-            messages: vec![Message {
-                role: "user".to_string(),
-                content: prompt,
-            }],
+            model: &self.model,
+            messages,
             temperature: Some(0.3),
             max_tokens: None,
+            response_format,
         };
         let total_attempts = self.retry_count.saturating_add(1);
         let mut last_error: Option<Error> = None;
@@ -727,7 +939,10 @@ impl OpenAiTranslator {
                         if status.is_success() {
                             match Self::read_body_limited(response, MAX_SUCCESS_BODY_BYTES).await {
                                 Ok(body) => match parse(&body) {
-                                    Ok(parsed) => AttemptOutcome::Done(Ok(parsed), Some(code)),
+                                    Ok(parsed) => AttemptOutcome::Done(
+                                        ChatAttemptResult::Ok(parsed),
+                                        Some(code),
+                                    ),
                                     Err(err) => {
                                         tracing::Span::current()
                                             .record("error", tracing::field::display(&err));
@@ -743,19 +958,36 @@ impl OpenAiTranslator {
                         } else if is_permanent_status(status) {
                             let body = read_error_body(response).await;
                             let detail = Self::http_error_detail(&body);
-                            let err = if is_missing_api_key(status, &body) {
-                                error!(
-                                    "Translation API rejected the request (missing or invalid API key){detail}"
-                                );
-                                Error::TranslationMissingApiKey
+                            if response_format.is_some()
+                                && is_response_format_rejection(status, &body)
+                            {
+                                let summary = format!("upstream returned HTTP {status}{detail}");
+                                tracing::Span::current().record("error", summary.as_str());
+                                AttemptOutcome::Done(
+                                    ChatAttemptResult::ResponseFormatRejected {
+                                        status: code,
+                                        body,
+                                    },
+                                    Some(code),
+                                )
                             } else {
-                                error!("Translation API returned permanent HTTP {status}{detail}");
-                                Error::TranslationRequest(format!(
-                                    "upstream returned HTTP {status}{detail}"
-                                ))
-                            };
-                            tracing::Span::current().record("error", tracing::field::display(&err));
-                            AttemptOutcome::Done(Err(err), Some(code))
+                                let err = if is_missing_api_key(status, &body) {
+                                    error!(
+                                        "Translation API rejected the request (missing or invalid API key){detail}"
+                                    );
+                                    Error::TranslationMissingApiKey
+                                } else {
+                                    error!(
+                                        "Translation API returned permanent HTTP {status}{detail}"
+                                    );
+                                    Error::TranslationRequest(format!(
+                                        "upstream returned HTTP {status}{detail}"
+                                    ))
+                                };
+                                tracing::Span::current()
+                                    .record("error", tracing::field::display(&err));
+                                AttemptOutcome::Done(ChatAttemptResult::Err(err), Some(code))
+                            }
                         } else if code == 429 {
                             let retry_after = response
                                 .headers()
@@ -836,12 +1068,12 @@ impl OpenAiTranslator {
             Error::TranslationRequest("translation API request failed".to_string())
         });
         let result = if self.retry_count > 0 {
-            Err(Error::TranslationMaxRetriesExceeded {
+            ChatAttemptResult::Err(Error::TranslationMaxRetriesExceeded {
                 attempts: total_attempts,
                 last_error: final_error.to_string(),
             })
         } else {
-            Err(final_error)
+            ChatAttemptResult::Err(final_error)
         };
         RetryOutcome {
             result,
@@ -897,6 +1129,7 @@ impl OpenAiTranslator {
             target = %target,
             batch_size = items.len(),
             input_bytes,
+            response_format = tracing::field::Empty,
             output_bytes = tracing::field::Empty,
             attempts = tracing::field::Empty,
             http_status = tracing::field::Empty,
@@ -978,16 +1211,82 @@ impl OpenAiTranslator {
                 }
             };
 
-            let outcome = self
-                .request_chat_with_retry(prompt, parse_batch_completion)
-                .await;
+            let has_line_hints = active_items.iter().any(|item| {
+                item.expected_line_count.is_some_and(|count| count > 0) || item.text.contains('\n')
+            });
+            let messages = [
+                Message {
+                    role: "system".to_string(),
+                    content: Self::create_batch_system_prompt(source, target, has_line_hints),
+                },
+                Message {
+                    role: "user".to_string(),
+                    content: prompt,
+                },
+            ];
+
             let current = tracing::Span::current();
-            current.record("attempts", u64::from(outcome.attempts));
-            if let Some(status) = outcome.last_http_status {
+            let mut active_format = self.batch_response_format.load();
+            let mut total_attempts = 0_u32;
+            let mut last_http_status: Option<u16> = None;
+            let mut batch_result: Option<Result<BatchCompletion>> = None;
+
+            for _ in 0..=MAX_RESPONSE_FORMAT_DOWNGRADES {
+                current.record("response_format", active_format.as_str());
+                let outcome = self
+                    .request_chat_with_retry(
+                        &messages,
+                        active_format.payload(),
+                        parse_batch_completion,
+                    )
+                    .await;
+                total_attempts = total_attempts.saturating_add(outcome.attempts);
+                if outcome.last_http_status.is_some() {
+                    last_http_status = outcome.last_http_status;
+                }
+
+                match outcome.result {
+                    ChatAttemptResult::Ok(completion) => {
+                        batch_result = Some(Ok(completion));
+                        break;
+                    }
+                    ChatAttemptResult::Err(err) => {
+                        batch_result = Some(Err(err));
+                        break;
+                    }
+                    ChatAttemptResult::ResponseFormatRejected { status, body } => {
+                        let detail = Self::http_error_detail(&body);
+                        if let Some(next_format) =
+                            self.batch_response_format.downgrade_from(active_format)
+                        {
+                            warn!(
+                                from = active_format.as_str(),
+                                to = next_format.as_str(),
+                                http_status = status,
+                                "Translation API rejected batch response_format; downgrading and retrying{detail}"
+                            );
+                            active_format = next_format;
+                        } else {
+                            batch_result = Some(Err(Error::TranslationRequest(format!(
+                                "upstream returned HTTP {status}{detail}"
+                            ))));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let batch_result = batch_result.unwrap_or_else(|| {
+                Err(Error::TranslationRequest(
+                    "batch response_format downgrade limit exceeded".to_string(),
+                ))
+            });
+            current.record("attempts", u64::from(total_attempts));
+            if let Some(status) = last_http_status {
                 current.record("http_status", u64::from(status));
             }
 
-            let failure = match outcome.result {
+            let failure = match batch_result {
                 Ok(BatchCompletion::Content(raw_content)) => {
                     match parse_batch_response(&raw_content, active_items.len()) {
                         Ok(translated_active) => {
@@ -1043,7 +1342,7 @@ impl OpenAiTranslator {
 }
 
 enum AttemptOutcome<T> {
-    Done(Result<T>, Option<u16>),
+    Done(ChatAttemptResult<T>, Option<u16>),
     Retry(Error, Option<u16>, Option<Duration>),
 }
 
@@ -1105,9 +1404,12 @@ impl Translator for OpenAiTranslator {
                     return Ok(text.to_string());
                 }
 
-                let prompt = Self::create_prompt(text, source, target);
+                let messages = [Message {
+                    role: "user".to_string(),
+                    content: Self::create_prompt(text, source, target),
+                }];
                 let outcome = self
-                    .request_chat_with_retry(prompt, parse_single_completion)
+                    .request_chat_with_retry(&messages, None, parse_single_completion)
                     .await;
                 let current = tracing::Span::current();
                 current.record("attempts", u64::from(outcome.attempts));
@@ -1116,11 +1418,19 @@ impl Translator for OpenAiTranslator {
                 }
                 current.record("duration_ms", started.elapsed().as_secs_f64() * 1_000.0);
                 match outcome.result {
-                    Ok(translated) => {
+                    ChatAttemptResult::Ok(translated) => {
                         current.record("output_bytes", translated.len());
                         Ok(translated)
                     }
-                    Err(err) => {
+                    ChatAttemptResult::Err(err) => {
+                        current.record("error", tracing::field::display(&err));
+                        Err(err)
+                    }
+                    ChatAttemptResult::ResponseFormatRejected { status, body } => {
+                        let detail = Self::http_error_detail(&body);
+                        let err = Error::TranslationRequest(format!(
+                            "upstream returned HTTP {status}{detail}"
+                        ));
                         current.record("error", tracing::field::display(&err));
                         Err(err)
                     }
